@@ -15,6 +15,7 @@ import app.ccmobile.ui.resetTime
 import app.ccmobile.R
 import app.ccmobile.data.Approval
 import app.ccmobile.data.SessionSummary
+import app.ccmobile.data.StepsText
 
 object Notifier {
     const val CHANNEL_APPROVALS = "approvals"
@@ -111,13 +112,40 @@ object Notifier {
     fun showWorking(context: Context, session: SessionSummary, since: Long) {
         if (!canPost(context)) return
         val waiting = session.status == "needs_approval"
-        val notification = NotificationCompat.Builder(context, CHANNEL_ACTIVITY)
+        val steps = session.steps
+        val hasSteps = steps.isNotEmpty()
+        val counts = if (hasSteps) StepsText.counts(steps) else null
+        val contentText = when {
+            waiting -> "Waiting for you to approve"
+            hasSteps -> StepsText.currentStepTitle(steps)?.let { "${counts!!.done}/${counts.total} · $it" }
+                ?: StepsText.summaryLine(steps)
+            else -> session.lastActivity.ifBlank { "Working…" }
+        }
+        val shortChip = when {
+            waiting -> "Approve"
+            hasSteps -> StepsText.shortBadge(steps)
+            else -> "Working"
+        }
+        val builder = NotificationCompat.Builder(context, CHANNEL_ACTIVITY)
             .setSmallIcon(R.drawable.ic_terminal)
             .setContentTitle(session.title)
-            .setContentText(if (waiting) "Waiting for you to approve" else session.lastActivity.ifBlank { "Working…" })
+            .setContentText(contentText)
             .setSubText(session.repoName)
-            .setShortCriticalText(if (waiting) "Approve" else "Working")
-            .setProgress(0, 0, !waiting)
+            .setShortCriticalText(shortChip)
+            .apply {
+                if (!waiting && counts != null) {
+                    setProgress(counts.total, counts.done, false)
+                } else {
+                    setProgress(0, 0, !waiting)
+                }
+                if (hasSteps) {
+                    setStyle(
+                        NotificationCompat.BigTextStyle()
+                            .bigText(StepsText.formatWorkingBigText(session, maxVisible = 7))
+                            .setSummaryText(StepsText.summaryLine(steps)),
+                    )
+                }
+            }
             .setWhen(since)
             .setShowWhen(true)
             .setUsesChronometer(true)
@@ -134,21 +162,28 @@ object Notifier {
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 ),
             )
-            .build()
         @Suppress("MissingPermission")
-        NotificationManagerCompat.from(context).notify(session.id, TASK_ID, notification)
+        NotificationManagerCompat.from(context).notify(session.id, TASK_ID, builder.build())
     }
 
     /** Replaces a task's working notification with one saying it finished, which sounds and pops up. */
     fun showFinished(context: Context, session: SessionSummary) {
         NotificationManagerCompat.from(context).cancel(session.id, TASK_ID)
         if (!canPost(context)) return
+        val steps = session.steps
+        val baseTitle = if (session.status == "error") "Stopped with an error" else "Finished"
+        val title = if (steps.isNotEmpty()) "$baseTitle · ${StepsText.summaryLine(steps)}" else baseTitle
+        val bigText = if (steps.isNotEmpty()) {
+            (listOf(session.title) + StepsText.formatNotificationLines(steps, maxVisible = 7)).joinToString("\n")
+        } else {
+            listOf(session.title, session.lastActivity).filter { it.isNotBlank() }.joinToString("\n")
+        }
         val notification = NotificationCompat.Builder(context, CHANNEL_FINISHED)
             .setSmallIcon(R.drawable.ic_check)
-            .setContentTitle(if (session.status == "error") "Stopped with an error" else "Finished")
+            .setContentTitle(title)
             .setContentText(session.title)
             .setSubText(session.repoName)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(listOf(session.title, session.lastActivity).filter { it.isNotBlank() }.joinToString("\n")))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(openSessionIntent(context, session.id))

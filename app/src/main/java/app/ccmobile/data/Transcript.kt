@@ -41,8 +41,12 @@ class Transcript(private val sid: String, private val title: String) {
     private var lastCost = 0.0 // the session's running total at the previous result
     private var turnInput = 0L
     private var turnOutput = 0L
+    private var lastResultText: String? = null
+    private var suppressDuplicateResultText: String? = null
+    private var latestSteps: List<StepItem> = emptyList()
 
     fun snapshot(): List<Item> = items.toList()
+    fun currentSteps(): List<StepItem> = latestSteps
 
     fun applyAll(messages: List<JsonObject>) = messages.forEach(::apply)
 
@@ -71,6 +75,11 @@ class Transcript(private val sid: String, private val title: String) {
             "result" -> {
                 dropLive()
                 val raw = (msg.str("result") ?: msg.str("subtype") ?: "error").trim()
+                if (msg.bool("is_error") != true && suppressDuplicateResultText != null && raw == suppressDuplicateResultText) {
+                    suppressDuplicateResultText = null
+                    return
+                }
+                suppressDuplicateResultText = null
                 val hasRunningTool = items.any { it is ToolItem && it.state == ToolState.Running }
                 val endedWithAssistant = items.lastOrNull() is AssistantItem && !hasRunningTool
                 val recoveredTransientError = endedWithAssistant && isTransientTurnError(raw)
@@ -107,6 +116,7 @@ class Transcript(private val sid: String, private val title: String) {
                     ).joinToString(" · ")
                 }
                 add(TurnEndItem(nextKey(), text, error))
+                if (!error && raw.isNotEmpty()) lastResultText = raw
             }
         }
     }
@@ -133,6 +143,18 @@ class Transcript(private val sid: String, private val title: String) {
 
     private fun onAssistant(msg: JsonObject) {
         val message = msg.obj("message") ?: return
+        val content = message.arr("content") ?: return
+        val uuid = msg.str("uuid")
+        if (uuid?.startsWith("turn-") == true && items.lastOrNull() is TurnEndItem) {
+            val turnText = content.mapNotNull { (it as? JsonObject)?.takeIf { b -> b.str("type") == "text" }?.str("text") }
+                .joinToString("").trim()
+            val prevAssistantText = (items.getOrNull(items.lastIndex - 1) as? AssistantItem)?.text?.trim()
+            if (turnText.isNotEmpty() && (turnText == lastResultText || turnText == prevAssistantText)) {
+                suppressDuplicateResultText = turnText
+                return
+            }
+        }
+        suppressDuplicateResultText = null
         message.obj("usage")?.let { u ->
             val inp = (u.num("input_tokens") ?: 0.0).toLong()
             val cache = (u.num("cache_read_input_tokens") ?: u.num("cache_read_tokens") ?: 0.0).toLong()
@@ -140,7 +162,6 @@ class Transcript(private val sid: String, private val title: String) {
             turnInput += inp + cache
             turnOutput += out
         }
-        val content = message.arr("content") ?: return
         for (block in content) {
             block as? JsonObject ?: continue
             when (block.str("type")) {
@@ -153,6 +174,7 @@ class Transcript(private val sid: String, private val title: String) {
                     dropLive()
                     val name = block.str("name") ?: "Tool"
                     val input = block.obj("input") ?: JsonObject(emptyMap())
+                    StepsText.fromToolInput(name, input)?.let { latestSteps = it }
                     add(ToolItem(block.str("id") ?: nextKey(), name, ToolText.summary(name, input), ToolText.lineDelta(name, input)))
                 }
             }
@@ -165,6 +187,8 @@ class Transcript(private val sid: String, private val title: String) {
         when (val content = msg.obj("message")?.get("content")) {
             is JsonPrimitive -> {
                 turnInput = 0L; turnOutput = 0L
+                lastResultText = null; suppressDuplicateResultText = null
+                latestSteps = emptyList()
                 add(UserItem(nextKey(), content.content, attachmentNames(msg)))
             }
             is kotlinx.serialization.json.JsonArray -> for (block in content) {
@@ -172,6 +196,8 @@ class Transcript(private val sid: String, private val title: String) {
                 when (block.str("type")) {
                     "text" -> {
                         turnInput = 0L; turnOutput = 0L
+                        lastResultText = null; suppressDuplicateResultText = null
+                        latestSteps = emptyList()
                         add(UserItem(nextKey(), block.str("text").orEmpty()))
                     }
                     "tool_result" -> {

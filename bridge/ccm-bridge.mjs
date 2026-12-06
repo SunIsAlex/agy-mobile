@@ -9,16 +9,39 @@ import { spawn, execFile, execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import dns from 'node:dns';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
+import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { VoiceStream } from './voice.mjs';
 import { startCarbonGateway } from './carbon-gateway.mjs';
+import {
+  isSupportedEffortInCatalog,
+  normalizeEffortId,
+  parseAcpModelsList,
+  parseAgyModelsOutput,
+  resolveCatalogModelQuery,
+  resolveDynamicModelEffort,
+} from './model-catalog.mjs';
+
+const isFakeAcpBin = (() => {
+  const bin = process.env.CCM_AGY_BIN || '';
+  if (!bin) return false;
+  if (bin.includes('fake-acp')) return true;
+  try { return fs.readFileSync(bin, 'utf8').includes('fake-acp.mjs'); } catch { return false; }
+})();
+if (process.env.CCM_BRIDGE_ENGINE === 'acp' || isFakeAcpBin) {
+  const { runDaemon } = await import('./agy-daemon.mjs');
+  await runDaemon(process.argv.slice(2));
+} else {
 
 dns.setDefaultResultOrder('ipv4first');
 
-const VERSION = 1;
+const VERSION = process.env.CCM_LEGACY_PROTO === '1' ? 1 : 2;
 const MAX_EVENTS = 4000;
 const MAX_DIFF_BYTES = 1_000_000;
 // History sent when the app opens a task; older events are left out past this. The app reads
@@ -42,21 +65,27 @@ const MAX_INLINE_IMAGE_BYTES = 3_750_000; // 5 MB once base64-encoded
 // A finished turn leaves agy's process waiting for the next message, holding memory and waking
 // the phone. It's stopped after this long idle; the next message resumes the session (--conversation).
 const IDLE_EXIT_MS = Number(process.env.CCM_IDLE_EXIT_MS ?? 60_000);
+// Google OAuth access tokens expire after ~1h; renew proactively before expiry and retry auth errors.
+const OAUTH_RENEW_LEAD_MS = Number(process.env.CCM_OAUTH_RENEW_LEAD_MS ?? 10 * 60_000);
+const OAUTH_RENEW_CHECK_MS = Number(process.env.CCM_OAUTH_RENEW_CHECK_MS ?? 60_000);
+const MAX_AUTH_RETRIES_PER_TURN = 2;
 
 // ---------- args & config ----------
 
+const CHROOT_HOME = path.resolve(process.env.CCM_CHROOT_HOME || '/data/ccm/home');
+const CHROOT_ROOTFS = path.resolve(process.env.CCM_CHROOT_ROOTFS || '/data/ccm/rootfs');
+
 function parseArgs(argv) {
   // The Debian chroot's own storage (chroot/ccm-chroot) is a default root too, when this side can read it.
-  const chrootHome = '/data/ccm/home';
   const readable = (d) => { try { fs.accessSync(d, fs.constants.R_OK | fs.constants.X_OK); return fs.statSync(d).isDirectory(); } catch { return false; } };
-  const roots = [os.homedir(), ...(readable(chrootHome) && fs.realpathSync(chrootHome) !== fs.realpathSync(os.homedir()) ? [chrootHome] : [])];
-  const opts = { host: '127.0.0.1', port: 8765, roots, pair: false, showToken: false };
+  const roots = [os.homedir(), ...(readable(CHROOT_HOME) && fs.realpathSync(CHROOT_HOME) !== fs.realpathSync(os.homedir()) ? [CHROOT_HOME] : [])];
+  const opts = { host: '127.0.0.1', port: 8765, roots, explicitRoots: false, pair: false, showToken: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
     if (a === '--host') opts.host = next();
     else if (a === '--port') opts.port = Number(next());
-    else if (a === '--roots') opts.roots = next().split(',').map((r) => path.resolve(r.replace(/^~/, os.homedir())));
+    else if (a === '--roots') { opts.roots = next().split(',').map((r) => path.resolve(r.replace(/^~/, os.homedir()))); opts.explicitRoots = true; }
     else if (a === '--pair') opts.pair = true;
     else if (a === '--show-token') opts.showToken = true;
     else if (a === '--state-dir') opts.stateDir = next();
@@ -108,8 +137,6 @@ const claudeProjectsDir = path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(o
 const HYBRID_SPILLOVER_MODEL = 'gemini-4-hydrogen';
 // bypassPermissions is the app's "YOLO" mode (--dangerously-skip-permissions).
 const MODES = ['fast', 'acceptEdits', 'plan', 'default', 'auto', 'manual', 'dontAsk', 'bypassPermissions'];
-// Reasoning effort (--effort); null leaves it to the model's default.
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 function loadToken() {
   const file = path.join(stateDir, 'token');
@@ -378,20 +405,452 @@ function historyEvents(events) {
   return [{ type: 'bridge', subtype: 'note', message: `${i} earlier events not shown: too large to load on the phone.` }, ...events.slice(i)];
 }
 
+const VALID_STEP_STATUSES = new Set(['pending', 'in_progress', 'done', 'skipped', 'failed']);
+
+/** Normalizes AGY `update_steps` or Claude Code `TodoWrite` tool input into `[{ title, status }]`, or null if unrelated. */
+function normalizeSteps(toolName, input) {
+  if (toolName !== 'update_steps' && toolName !== 'TodoWrite') return null;
+  if (!input || typeof input !== 'object') return null;
+  let raw = toolName === 'update_steps' ? input.steps : input.todos;
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw); } catch { return null; }
+  }
+  if (!Array.isArray(raw)) return null;
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const title = String(item.title ?? item.content ?? '').trim();
+    if (!title) continue;
+    let status = String(item.status ?? 'pending').trim().toLowerCase();
+    if (status === 'completed') status = 'done';
+    if (!VALID_STEP_STATUSES.has(status)) status = 'pending';
+    out.push({ title: title.slice(0, 160), status });
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+/** Human-readable one-line summary of the current step checklist for session activity. */
+function formatStepsActivity(steps) {
+  if (!Array.isArray(steps) || !steps.length) return '';
+  const total = steps.length;
+  let done = 0;
+  let skipped = 0;
+  let failed = 0;
+  let active = null;
+  for (const s of steps) {
+    if (s.status === 'done') done++;
+    else if (s.status === 'skipped') skipped++;
+    else if (s.status === 'failed') failed++;
+    else if (s.status === 'in_progress' && !active) active = s;
+  }
+  if (active) return `${done}/${total} · ${active.title}`;
+  const parts = [`${done}/${total} steps`];
+  if (skipped) parts.push(`${skipped} skipped`);
+  if (failed) parts.push(`${failed} failed`);
+  return parts.join(' · ');
+}
+
+/** Recovers the latest step checklist from the current turn in an event list. */
+function extractLatestStepsFromEvents(events) {
+  if (!Array.isArray(events) || !events.length) return [];
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (!e || typeof e !== 'object') continue;
+    if (e.type === 'assistant' && Array.isArray(e.message?.content)) {
+      const blocks = e.message.content;
+      for (let j = blocks.length - 1; j >= 0; j--) {
+        const b = blocks[j];
+        if (b?.type === 'tool_use') {
+          const parsed = normalizeSteps(b.name, b.input);
+          if (parsed !== null) return parsed;
+        }
+      }
+    } else if (e.type === 'user') {
+      const c = e.message?.content;
+      const isUserPrompt = (typeof c === 'string' && c.trim().length > 0) ||
+        (Array.isArray(c) && c.some((b) => b?.type === 'text' && String(b.text ?? '').trim().length > 0));
+      if (isUserPrompt) break;
+    }
+  }
+  return [];
+}
+
+/** Native swarm tool names whose wait/coordination turns must not be treated as hung commands. */
+const SWARM_TOOLS = new Set(['swarm', 'post_message', 'read_board', 'swarm_wait']);
+const SWARM_BOARD_ACTIVITY = {
+  swarm_wait: 'Waiting for posts',
+  read_board: 'Reading the board',
+  post_message: 'Posting to the board',
+};
+const SWARM_DIRECTIVE =
+  '[Swarm Mode: Execute this request using AGY native Swarm mode. Read ~/.gemini/antigravity-cli/builtin/skills/native_swarm/SKILL.md if needed, name the swarm with `swarm{action:"title", ...}`, add specialized workers via `swarm{action:"add", ...}`, and coordinate on the board with `post_message`, `read_board`, and `swarm_wait` until verified and done.]';
+
+const INTERNAL_HIDDEN_SKILLS = new Set(['swarm_monitor', 'swarm_pane', 'swarm_narrator', 'native_swarm', 'swarm']);
+const WORKSPACE_SKILL_DIRS = [
+  '.agents/skills',
+  '.agent/skills',
+  '_agents/skills',
+  '_agent/skills',
+  '.gemini/skills',
+  '.claude/skills',
+];
+
+function parseSkillFrontmatter(filePath) {
+  let raw = '';
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(16384);
+      const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
+      raw = buf.toString('utf8', 0, bytes);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return { name: path.basename(path.dirname(filePath)), description: '', modelInvocable: true };
+  }
+  const fallbackName = path.basename(path.dirname(filePath));
+  const m = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!m) return { name: fallbackName, description: '', modelInvocable: true };
+
+  const lines = m[1].split(/\r?\n/);
+  let name = fallbackName;
+  let description = '';
+  let modelInvocable = true;
+
+  for (let i = 0; i < lines.length; i++) {
+    const kv = lines[i].match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+    if (!kv) continue;
+    const key = kv[1].toLowerCase();
+    const val = kv[2].trim();
+    if (key === 'name' && val) {
+      name = val.replace(/^['"]|['"]$/g, '').trim() || fallbackName;
+    } else if (key === 'model_invocable') {
+      const unquoted = val.replace(/^['"]|['"]$/g, '').trim().toLowerCase();
+      if (unquoted === 'false' || unquoted === 'no') modelInvocable = false;
+    } else if (key === 'description') {
+      if (/^[>|][+-]?$/.test(val)) {
+        const parts = [];
+        while (i + 1 < lines.length) {
+          const next = lines[i + 1];
+          if (next.trim() === '') { i++; continue; }
+          if (!/^\s+/.test(next)) break;
+          parts.push(next.trim());
+          i++;
+        }
+        description = parts.join(' ').replace(/\s+/g, ' ').trim();
+      } else {
+        description = val.replace(/^['"]|['"]$/g, '').replace(/\s+/g, ' ').trim();
+      }
+    }
+  }
+  return { name, description, modelInvocable };
+}
+
+function scanSkillsRoot(rootDir, scope, byName) {
+  if (!rootDir || !fs.existsSync(rootDir)) return;
+  let entries = [];
+  try { entries = fs.readdirSync(rootDir, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) {
+    const subDir = path.join(rootDir, entry.name);
+    let isDir = entry.isDirectory();
+    if (!isDir && entry.isSymbolicLink()) {
+      try { isDir = fs.statSync(subDir).isDirectory(); } catch { isDir = false; }
+    }
+    if (!isDir) continue;
+    const skillMd = path.join(subDir, 'SKILL.md');
+    if (!fs.existsSync(skillMd)) continue;
+    const parsed = parseSkillFrontmatter(skillMd);
+    const key = parsed.name.toLowerCase();
+    if (INTERNAL_HIDDEN_SKILLS.has(key)) continue;
+    if (scope === 'builtin' && !parsed.modelInvocable) continue;
+    if (byName.has(key)) continue;
+    byName.set(key, {
+      name: parsed.name,
+      description: parsed.description,
+      path: skillMd,
+      scope,
+      builtin: scope === 'builtin',
+    });
+  }
+}
+
+/** Discovers AGY skills in workspace > global > built-in precedence order, deduplicated by name. */
+function listSkills(cwd = null) {
+  const byName = new Map();
+  const home = safeRealpath(os.homedir());
+
+  if (cwd) {
+    let dir = safeRealpath(String(cwd));
+    const visited = new Set();
+    while (dir && !visited.has(dir) && dir !== home) {
+      visited.add(dir);
+      try {
+        if (!fs.statSync(dir).isDirectory()) break;
+      } catch {
+        break;
+      }
+      for (const rel of WORKSPACE_SKILL_DIRS) {
+        scanSkillsRoot(path.join(dir, rel), 'workspace', byName);
+      }
+      if (fs.existsSync(path.join(dir, '.git'))) break;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+
+  const globalDirs = [
+    ...(process.env.AGY_SKILLS_DIR ? [path.resolve(process.env.AGY_SKILLS_DIR)] : []),
+    path.join(os.homedir(), '.gemini', 'config', 'skills'),
+    path.join(os.homedir(), '.agents', 'skills'),
+    path.join(os.homedir(), '.gemini', 'skills'),
+  ];
+  for (const gd of globalDirs) scanSkillsRoot(gd, 'global', byName);
+
+  scanSkillsRoot(path.join(agyDataDir, 'builtin', 'skills'), 'builtin', byName);
+
+  const rank = { workspace: 0, global: 1, builtin: 2 };
+  return [...byName.values()].sort((a, b) =>
+    (rank[a.scope] ?? 9) - (rank[b.scope] ?? 9) || a.name.localeCompare(b.name),
+  );
+}
+
+function formatSkillDirective(skillName, cwd) {
+  const clean = String(skillName ?? '').trim();
+  if (!clean) return '';
+  const match = listSkills(cwd).find((sk) => sk.name.toLowerCase() === clean.toLowerCase());
+  if (match) {
+    return `[Selected Skill: ${match.name}]\nThe user explicitly selected the skill "${match.name}" (${match.path}) for this session. Read and strictly follow its SKILL.md instructions before proceeding, overriding other conflicting skills unless the user explicitly asks otherwise.`;
+  }
+  return `[Selected Skill: ${clean}]\nThe user explicitly selected the skill "${clean}" for this session. Read and strictly follow its SKILL.md instructions before proceeding, overriding other conflicting skills unless the user explicitly asks otherwise.`;
+}
+
+/** Returns `<agyDataDir>/brain/<convId>/.system_generated/swarm` when convId is valid, else null. */
+function swarmDirForConv(convId) {
+  if (!convId || !/^[\w-]+$/.test(String(convId))) return null;
+  return path.join(agyDataDir, 'brain', String(convId), '.system_generated', 'swarm');
+}
+
+function unquoteSwarmArg(v) {
+  if (typeof v !== 'string') return v == null ? '' : String(v);
+  const s = v.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try { return String(JSON.parse(s)); } catch { return s.slice(1, -1); }
+  }
+  return s;
+}
+
+function summarizeSwarmToolCall(tc) {
+  const name = tc?.name || '';
+  if (!name) return '';
+  if (SWARM_BOARD_ACTIVITY[name]) return SWARM_BOARD_ACTIVITY[name];
+  const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
+  const summary = unquoteSwarmArg(args.toolSummary || args.toolAction || '');
+  if (summary) return summary.slice(0, 96);
+  const target = unquoteSwarmArg(args.Path || args.TargetFile || args.AbsolutePath || args.CommandLine || args.Query || args.Pattern || '');
+  if (target) return `${name} ${path.basename(target) || target}`.slice(0, 96);
+  return name.slice(0, 96);
+}
+
+/**
+ * Inspects the tail of a swarm member's compact transcript.jsonl to infer live idle/working status,
+ * current activity label, and any terminal quota/step failure.
+ */
+function summarizeSwarmMemberTranscript(convId) {
+  const file = convId ? findCliTranscript(convId) : null;
+  if (!file || !fs.existsSync(file)) return { idle: null, activity: '', failure: null, mtimeMs: 0 };
+  try {
+    const stat = fs.statSync(file);
+    const readLen = Math.min(stat.size, 32768);
+    const buf = Buffer.alloc(readLen);
+    const fd = fs.openSync(file, 'r');
+    fs.readSync(fd, buf, 0, readLen, stat.size - readLen);
+    fs.closeSync(fd);
+    const steps = [];
+    for (const line of buf.toString('utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj && typeof obj === 'object' && obj.type) steps.push(obj);
+      } catch {}
+    }
+    if (!steps.length) return { idle: null, activity: '', failure: null, mtimeMs: stat.mtimeMs };
+
+    let activity = '';
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const st = steps[i];
+      if (st.type !== 'PLANNER_RESPONSE') continue;
+      const calls = Array.isArray(st.tool_calls) ? st.tool_calls : [];
+      if (calls.some((c) => c?.name === 'swarm_wait')) {
+        activity = SWARM_BOARD_ACTIVITY.swarm_wait;
+        break;
+      }
+      const labeled = calls.map(summarizeSwarmToolCall).filter(Boolean).pop();
+      if (labeled) { activity = labeled; break; }
+      const heading = String(st.thinking || '').split('\n').find((l) => /^#{1,3}\s+/.test(l))?.replace(/^#+\s*/, '').trim();
+      if (heading) { activity = heading.slice(0, 96); break; }
+    }
+
+    let idle = false;
+    const results = [];
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const st = steps[i];
+      if (st.type === 'GENERIC') {
+        results.unshift(st);
+        continue;
+      }
+      if (st.type === 'PLANNER_RESPONSE') {
+        const calls = Array.isArray(st.tool_calls) ? st.tool_calls : [];
+        if (calls.length === 0) {
+          idle = results.length === 0;
+        } else {
+          const waitIdx = calls.findIndex((c) => c?.name === 'swarm_wait');
+          idle = waitIdx >= 0 && results.length >= calls.length && results[waitIdx]?.status === 'DONE';
+        }
+        break;
+      }
+      break;
+    }
+
+    const last = steps[steps.length - 1];
+    let failure = null;
+    if (last?.type === 'ERROR_MESSAGE') {
+      const text = String(last.error || last.content || 'Model error');
+      failure = /quota|rate.?limit|\b429\b|resource_exhausted/i.test(text) ? 'quota' : 'error';
+    } else if (last?.status === 'ERROR' && Date.now() - stat.mtimeMs >= 60_000) {
+      failure = 'error';
+    }
+    return { idle, activity, failure, mtimeMs: stat.mtimeMs };
+  } catch {
+    return { idle: null, activity: '', failure: null, mtimeMs: 0 };
+  }
+}
+
+/**
+ * Reads native swarm state (`members.json` + `board.jsonl`) for coordinator conversation `convId`,
+ * returning null if no swarm has been created for it.
+ */
+function readSwarmState(convId) {
+  const dir = swarmDirForConv(convId);
+  if (!dir) return null;
+  const membersFile = path.join(dir, 'members.json');
+  if (!fs.existsSync(membersFile)) return null;
+  let roster;
+  try {
+    roster = JSON.parse(fs.readFileSync(membersFile, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!roster || typeof roster !== 'object' || !roster.members || typeof roster.members !== 'object') {
+    return null;
+  }
+
+  const msgs = [];
+  const postCounts = new Map();
+  const boardFile = path.join(dir, 'board.jsonl');
+  let boardStatKey = '0:0';
+  try {
+    const st = fs.statSync(boardFile);
+    boardStatKey = `${st.mtimeMs}:${st.size}`;
+    const raw = fs.readFileSync(boardFile, 'utf8');
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const m = JSON.parse(line);
+        if (!m || typeof m !== 'object' || m.control) continue;
+        const agent = String(m.agent ?? '');
+        postCounts.set(agent, (postCounts.get(agent) ?? 0) + 1);
+        msgs.push({
+          seq: Number(m.seq) || (msgs.length + 1),
+          agent,
+          text: String(m.text ?? ''),
+          time: String(m.time ?? ''),
+          ...(typeof m.channel === 'string' && m.channel && m.channel !== 'main' ? { channel: m.channel } : {}),
+        });
+      } catch {}
+    }
+  } catch {}
+  const head = msgs.length ? Number(msgs[msgs.length - 1].seq) || msgs.length : 0;
+
+  let working = 0;
+  let waiting = 0;
+  let killed = 0;
+  const members = Object.entries(roster.members)
+    .filter(([, m]) => m && typeof m === 'object')
+    .map(([name, m]) => {
+      const role = typeof m.role === 'string' && m.role ? m.role : (/^(narrator|monitor)(?:-\d+)?$/.test(name) ? name.replace(/-\d+$/, '') : 'worker');
+      const tr = m.killed ? { idle: true, activity: '', failure: null, mtimeMs: 0 } : summarizeSwarmMemberTranscript(m.conversation_id);
+      const status = m.killed
+        ? 'killed'
+        : (typeof tr.idle === 'boolean'
+          ? (tr.idle ? 'waiting' : 'working')
+          : (m.wake_mode === 'mentions' || m.wake_mode === 'anything' ? 'waiting' : 'working'));
+      if (m.killed) killed++;
+      else if (status === 'working') working++;
+      else waiting++;
+      return {
+        name,
+        role,
+        model: String(m.model || ''),
+        status,
+        activity: tr.activity || '',
+        killed: !!m.killed,
+        posts: postCounts.get(name) ?? 0,
+        ...(tr.failure ? { failure: tr.failure } : {}),
+      };
+    })
+    .sort((a, b) => (a.role === 'coordinator' ? 0 : 1) - (b.role === 'coordinator' ? 0 : 1) || a.name.localeCompare(b.name));
+
+  const recentMessages = msgs.slice(-120);
+  const title = String(roster.title || '');
+  const summary = {
+    active: working > 0,
+    working,
+    waiting,
+    killed,
+    title,
+    head,
+    members,
+  };
+  const signature = `${title}|${head}|${boardStatKey}|${members.map((m) => `${m.name}:${m.status}:${m.model}:${m.failure || ''}:${m.activity}:${m.mtimeMs || 0}`).join(';')}`;
+  return { summary, messages: recentMessages, signature };
+}
+
+/** Collects conversation IDs of all native swarm members so internal workers do not clutter the Resume list. */
+function collectSwarmWorkerIds() {
+  const ids = new Set();
+  const brainDir = path.join(agyDataDir, 'brain');
+  try {
+    for (const convId of fs.readdirSync(brainDir)) {
+      const mf = path.join(brainDir, convId, '.system_generated', 'swarm', 'members.json');
+      if (!fs.existsSync(mf)) continue;
+      try {
+        const roster = JSON.parse(fs.readFileSync(mf, 'utf8'));
+        for (const [name, m] of Object.entries(roster?.members || {})) {
+          if (name !== 'coordinator' && m?.conversation_id) ids.add(m.conversation_id);
+        }
+      } catch {}
+    }
+  } catch {}
+  return ids;
+}
+
 /** @type {Map<string, Session>} */
 const sessions = new Map();
 /** @type {Set<Client>} */
 const clients = new Set();
 
 class Session {
-  constructor({ id, cwd, title, model, effort, mode, createdAt, status, autoContinue, resumeAt, cliSessionId }) {
+  constructor({ id, cwd, title, model, effort, mode, createdAt, status, autoContinue, resumeAt, cliSessionId, swarmMode, steps, skill = null }) {
     this.id = id;
     this.cliSessionId = cliSessionId ?? null;
     this.cwd = cwd;
     this.title = title;
     this.model = model ?? null;
     this.currentModel = this.model;
-    this.effort = EFFORTS.includes(effort) ? effort : null;
+    this.effort = normalizeEffortId(effort);
     this.mode = mode ?? 'bypassPermissions';
     this.createdAt = createdAt ?? Date.now();
     this.updatedAt = this.createdAt;
@@ -418,12 +877,16 @@ class Session {
     this.limitRetryMs = 0;
     // Background jobs agy started.
     this.background = [];
+    this.swarmMode = !!swarmMode; // true when user requested Swarm mode for this session/next message
+    this.lastSwarmSig = null;
+    this.skill = typeof skill === 'string' && skill.trim() ? skill.trim() : null;
     this.idleTimer = null;
     this.idleExit = false; // agy's process is being stopped for being idle
     this.interrupted = false; // agy's process is being stopped due to user interrupt
     this.afterExit = []; // messages for agy sent meanwhile, for the process that resumes it
     this.stepText = new Map(); // step_index -> accumulated streamed text
     this.emittedTools = new Set(); // step_index where tool_use was emitted
+    this.emittedToolNames = new Map(); // step_index -> tool name
     this.emittedThinking = new Set(); // step_index where thinking was emitted
     this.syncedTranscriptSteps = new Set(); // step_index synced from transcript while a background tool was running
     this.turnHadText = false;
@@ -435,7 +898,8 @@ class Session {
     this.lastTurnLegacyContent = null;
     this.activeBilling = null; // 'sub' | 'api'
     this.effectiveModel = this.model;
-    this.hybridSpilloverUntil = null;
+    this.bucketExhaustedUntil = {};
+    this.subFallbackNotified = false;
     this.spilloverNotified = false;
     this.stuckToolDetectedAt = null;
     this.carbonNoticeShown = false; // "Gemini 4 Carbon needs ADC" note, once per launch attempt
@@ -447,9 +911,39 @@ class Session {
     this.wakeupRetryTimer = null;
     this.wakeupRetryScheduledAt = 0;
     this.wakeupStallTriggeredStep = -1;
+    this.authRetryCount = 0;
+    this.authRecoveryActive = false;
+    this.lastResultResponse = '';
+    this.lastAssistantText = '';
+    this.lastSeq = 0;
+    this.seqEvents = [];
+    this.seenClientMsgs = new Set();
+    this.steps = Array.isArray(steps) ? steps : [];
+  }
+
+  /** Returns full swarm state (`{ summary, messages, signature }`) if this session has a native swarm dir. */
+  readSwarmFull() {
+    return readSwarmState(this.cliSessionId ?? this.id);
+  }
+
+  /** Returns true while any non-killed worker or coordinator in this session's swarm is mid-turn. */
+  hasActiveSwarmWorkers() {
+    return Boolean(this.readSwarmFull()?.summary?.active);
+  }
+
+  /** Checks for swarm board/worker changes and pushes updates to clients and subscribers. */
+  syncSwarmState(force = false) {
+    const state = this.readSwarmFull();
+    const sig = state?.signature ?? null;
+    if (!force && sig === this.lastSwarmSig) return;
+    this.lastSwarmSig = sig;
+    if (!state) return;
+    broadcast({ ev: 'session', session: this.summary() });
+    sendToSubscribers(this.id, { ev: 'swarm_board', sid: this.id, swarm: state.summary, messages: state.messages });
   }
 
   summary() {
+    const swarm = this.readSwarmFull()?.summary ?? null;
     return {
       id: this.id, cwd: this.cwd, title: this.title, model: this.model,
       effectiveModel: this.effectiveModel ?? this.model,
@@ -462,6 +956,10 @@ class Session {
       running: this.link !== null, autoContinue: this.autoContinue, resumeAt: this.resumeAt,
       background: this.background.map((t) => t.description),
       ports: this.ports ?? [],
+      swarmMode: this.swarmMode,
+      ...(swarm ? { swarm } : {}),
+      steps: this.steps,
+      skill: this.skill,
     };
   }
 
@@ -472,7 +970,7 @@ class Session {
     const think = Number(u.thinking_tokens) || 0;
     const cacheRead = Number(u.cache_read_input_tokens ?? u.cache_read_tokens) || 0;
     if (!inp && !out && !think && !cacheRead) return false;
-    const effectiveOut = out >= think ? out : out + think;
+    const effectiveOut = out + think;
     this.inputTokens += inp;
     this.outputTokens += effectiveOut;
     this.thinkingTokens += think;
@@ -493,7 +991,7 @@ class Session {
     const meta = {
       ...this.summary(),
       cliSessionId: this.cliSessionId,
-      hybridSpilloverUntil: this.hybridSpilloverUntil,
+      bucketExhaustedUntil: this.bucketExhaustedUntil,
       started: this.started,
       cliSize: this.cliSize,
       pendingRequests: [...this.pending.values()],
@@ -508,20 +1006,21 @@ class Session {
       msg = { ...msg, billing: this.activeBilling ?? (isGeminiApiActive() ? 'api' : 'sub') };
     }
     const isEmptyAssistant = msg?.type === 'assistant' && Array.isArray(msg.message?.content) && msg.message.content.length === 0;
+    let seq = null;
     if (!isEmptyAssistant) {
+      seq = ++this.lastSeq;
       this.events.push(msg);
+      this.seqEvents.push({ seq, msg });
       if (this.events.length > MAX_EVENTS) this.events.splice(0, this.events.length - MAX_EVENTS);
+      if (this.seqEvents.length > MAX_EVENTS) this.seqEvents.splice(0, this.seqEvents.length - MAX_EVENTS);
     }
-    if (u) {
-      try { fs.appendFileSync(this.logFile, JSON.stringify(msg) + '\n'); } catch {}
-      if (this.addUsage(u, msg.billing, msg.message?.model)) {
-        this.persistMeta();
-        broadcast({ ev: 'session', session: this.summary() });
-        broadcast({ ev: 'usage_tick', sid: this.id, t: Date.now() });
-      }
-    } else {
-      fs.appendFile(this.logFile, JSON.stringify(msg) + '\n', () => {});
+    try { fs.appendFileSync(this.logFile, JSON.stringify(msg) + '\n'); } catch {}
+    if (u && this.addUsage(u, msg.billing, msg.message?.model)) {
+      this.persistMeta();
+      broadcast({ ev: 'session', session: this.summary() });
+      broadcast({ ev: 'usage_tick', sid: this.id, t: Date.now() });
     }
+    return seq;
   }
 
   setStatus(status, activity) {
@@ -542,7 +1041,10 @@ class Session {
       if (!this.link || this.idleExit || !['idle', 'error', 'limited'].includes(this.status) || this.pending.size) return;
       // Background jobs wake agy when they finish, and its child processes (a dev server, say) die with
       // it. Detached ones (a Gradle daemon, nohup jobs) outlive it, even when they listen on a port.
-      const busy = this.background.length || listProcesses().some((p) => p.sid === this.id && p.role === 'job' && !p.detached);
+      // Active native swarm workers also run inside agy's process while the coordinator parks on swarm_wait.
+      const busy = this.background.length
+        || this.hasActiveSwarmWorkers()
+        || listProcesses().some((p) => p.sid === this.id && p.role === 'job' && !p.detached);
       if (busy) { this.scheduleIdleExit(); return; } // look again later
       this.idleExit = true;
       this.link.kill();
@@ -553,40 +1055,45 @@ class Session {
   get keeperDir() { return path.join(keepersDir, this.id); }
 
   /**
-   * Resolves --model and --effort for agy:
-   * - Multi-effort models (gemini-4-hydrogen, gemini-4-carbon, gemini-4-argon, gemini-3.8-flash,
-   *   claude-opus-5-5, claude-sonnet-5-5) require --effort whenever --model is specified without an
-   *   effort suffix; when effort is unset ("Default"), default to "high".
-   * - On Google Subscription ('sub'), gemini-4-hydrogen natively supports "xhigh"; on Gemini API ('api')
-   *   or other models, "xhigh"/"max" maps to "high".
-   * - Single-effort models like gpt-oss-120b only support "medium" (or no --effort flag).
-   * - If model already has a -(low|medium|high|xhigh) suffix, strip it when an explicit effort is chosen.
+   * Resolves --model and --effort for agy dynamically from the discovered model catalog.
    */
   resolveAgyModelEffort(rawModel, rawEffort, billing = 'sub') {
-    const suffixMatch = rawModel ? String(rawModel).match(/^(.*)-(low|medium|high|xhigh)$/) : null;
-    const baseModel = suffixMatch ? suffixMatch[1] : (rawModel ? String(rawModel) : null);
-    const suffixEffort = suffixMatch ? suffixMatch[2] : null;
-    const supportsXhigh = billing === 'sub' && baseModel === 'gemini-4-hydrogen';
-    const normalizeEffort = (eff) => {
-      if (!eff) return null;
-      if (eff === 'max' || eff === 'xhigh') return supportsXhigh ? 'xhigh' : 'high';
-      return ['low', 'medium', 'high'].includes(eff) ? eff : null;
-    };
-    const validEffort = normalizeEffort(rawEffort);
-    if (!baseModel) return { model: null, effort: validEffort };
-    if (baseModel.startsWith('gpt-oss')) {
-      return { model: baseModel, effort: null };
+    return resolveDynamicModelEffort(
+      { ...modelsCatalog, provider: getConfiguredProvider() },
+      rawModel,
+      rawEffort,
+      billing,
+    );
+  }
+
+  /** Prunes expired bucket cooldowns and returns true if any subscription bucket is currently marked exhausted. */
+  hasActiveBucketCooldown(now = Date.now()) {
+    let any = false;
+    for (const [b, until] of Object.entries(this.bucketExhaustedUntil)) {
+      if (until > now) any = true;
+      else delete this.bucketExhaustedUntil[b];
     }
-    return {
-      model: baseModel,
-      effort: validEffort ?? normalizeEffort(suffixEffort) ?? 'high',
-    };
+    return any;
+  }
+
+  /** Returns true if model's subscription bucket is currently in cooldown or exhausted in live limits. */
+  isBucketExhausted(model, limitsObj = limits, now = Date.now()) {
+    this.hasActiveBucketCooldown(now);
+    const bucket = effectiveBucketForModel(model, limitsObj?.windows);
+    return Boolean(this.bucketExhaustedUntil[bucket] > now) || isModelQuotaExhausted(model, limitsObj);
+  }
+
+  /** Clears all per-bucket exhaustion cooldowns and fallback notification flags. */
+  clearBucketCooldowns() {
+    this.bucketExhaustedUntil = {};
+    this.subFallbackNotified = false;
+    this.spilloverNotified = false;
   }
 
   /**
    * Decides whether the next agy process runs on Google Subscription ('sub', $0 marginal cost)
-   * or the Gemini API ('api'), and picks the effective model & effort (e.g. Gemini 4 Hydrogen on
-   * Hybrid spillover).
+   * or the Gemini API ('api'), following the Hybrid cascade:
+   * primary subscription model -> Gemini 4 Hydrogen subscription -> Gemini API.
    */
   resolveSessionRouting() {
     if (process.env.CCM_LEGACY_PROTO === '1') {
@@ -597,22 +1104,24 @@ class Session {
     const hasOAuth = hasGoogleOAuthToken();
     const baseModel = this.model ? String(this.model).replace(/-(low|medium|high|xhigh)$/, '') : null;
     const isHydrogen = baseModel === 'gemini-4-hydrogen';
+    const isSubOnlyModel = Boolean(baseModel && (baseModel.startsWith('claude-') || baseModel.startsWith('gpt-') || baseModel.includes('orchestrator')));
 
     if (provider === 'gemini' && apiKey) {
-      const apiModel = baseModel && (baseModel.startsWith('claude-') || baseModel.startsWith('gpt-'))
+      const apiModel = isSubOnlyModel
         ? HYBRID_SPILLOVER_MODEL
         : this.model;
       return { billing: 'api', model: apiModel, effort: this.effort, reason: 'gemini_provider' };
     }
 
-    if (provider === 'hybrid' && apiKey) {
+    if (provider === 'hybrid') {
       if (!hasOAuth) {
-        const apiModel = baseModel && (baseModel.startsWith('claude-') || baseModel.startsWith('gpt-'))
+        if (!apiKey) return { billing: 'sub', model: this.model, effort: this.effort, reason: 'subscription' };
+        const apiModel = isSubOnlyModel
           ? HYBRID_SPILLOVER_MODEL
           : (this.model || HYBRID_SPILLOVER_MODEL);
         return { billing: 'api', model: apiModel, effort: this.effort ?? 'medium', reason: 'no_oauth' };
       }
-      if (isHydrogen && this.hydrogenSubUnsupported) {
+      if (isHydrogen && this.hydrogenSubUnsupported && apiKey) {
         const cap = getDailyApiLimitUsd();
         const spent = cap > 0 ? todayApiCostUsd() : 0;
         if (!(cap > 0 && spent >= cap)) {
@@ -620,22 +1129,23 @@ class Session {
         }
         return { billing: 'sub', model: null, effort: this.effort, reason: 'api_cap_fallback_sub' };
       }
-      const now = Date.now();
-      if (this.hybridSpilloverUntil && now >= this.hybridSpilloverUntil) {
-        this.hybridSpilloverUntil = null;
-      }
       const targetSubModel = this.model ?? 'agy';
-      const quotaExhausted = Boolean(this.hybridSpilloverUntil && now < this.hybridSpilloverUntil) ||
-        isModelQuotaExhausted(targetSubModel, limits);
-      if (quotaExhausted) {
-        const cap = getDailyApiLimitUsd();
-        const spent = cap > 0 ? todayApiCostUsd() : 0;
-        if (!(cap > 0 && spent >= cap)) {
-          const spilloverModel = baseModel === 'gemini-4-carbon' ? this.model : HYBRID_SPILLOVER_MODEL;
-          const spilloverEffort = this.effort ?? 'medium';
-          return { billing: 'api', model: spilloverModel, effort: spilloverEffort, reason: 'hybrid_spillover' };
+      const targetBucket = effectiveBucketForModel(targetSubModel, limits?.windows);
+      if (this.isBucketExhausted(targetSubModel, limits)) {
+        const canTryHydrogenSub = !isHydrogen && targetBucket !== 'gemini' && !this.hydrogenSubUnsupported;
+        if (canTryHydrogenSub && !this.isBucketExhausted(HYBRID_SPILLOVER_MODEL, limits)) {
+          return { billing: 'sub', model: HYBRID_SPILLOVER_MODEL, effort: this.effort, reason: 'hybrid_sub_fallback' };
         }
-        return { billing: 'sub', model: this.model, effort: this.effort, reason: 'api_cap_reached' };
+        if (apiKey) {
+          const cap = getDailyApiLimitUsd();
+          const spent = cap > 0 ? todayApiCostUsd() : 0;
+          if (!(cap > 0 && spent >= cap)) {
+            const spilloverModel = baseModel === 'gemini-4-carbon' ? this.model : HYBRID_SPILLOVER_MODEL;
+            const spilloverEffort = this.effort ?? 'medium';
+            return { billing: 'api', model: spilloverModel, effort: spilloverEffort, reason: 'hybrid_spillover' };
+          }
+          return { billing: 'sub', model: this.model, effort: this.effort, reason: 'api_cap_reached' };
+        }
       }
     }
 
@@ -648,13 +1158,31 @@ class Session {
     this.hydrogenNoticeShown = false;
     const route = this.resolveSessionRouting();
     const prevBilling = this.activeBilling;
+    const prevEffectiveModel = this.effectiveModel;
     this.activeBilling = route.billing;
     this.effectiveModel = route.model;
     if (route.billing === 'sub') {
-      if (prevBilling === 'api' && this.spilloverNotified && route.reason === 'subscription') {
-        this.emitLocal({ type: 'bridge', subtype: 'note', message: 'Subscription quota reset — switched back to Google subscription.' });
+      if (route.reason === 'subscription') {
+        if (prevBilling === 'api' && this.spilloverNotified) {
+          this.emitLocal({ type: 'bridge', subtype: 'note', message: 'Subscription quota reset — switched back to Google subscription.' });
+        } else if (this.subFallbackNotified && prevEffectiveModel !== route.model) {
+          this.emitLocal({ type: 'bridge', subtype: 'note', message: `Subscription quota reset — switched back to ${route.model ?? 'primary model'}.` });
+        }
+        this.subFallbackNotified = false;
+        this.spilloverNotified = false;
+      } else if (route.reason === 'hybrid_sub_fallback') {
+        if (prevBilling === 'api' && this.spilloverNotified) {
+          this.emitLocal({ type: 'bridge', subtype: 'note', message: 'Gemini subscription quota reset — switched back from Gemini API to Google Subscription (Gemini 4 Hydrogen).' });
+        } else if (!this.subFallbackNotified) {
+          this.emitLocal({
+            type: 'bridge',
+            subtype: 'note',
+            message: 'Subscription quota full — continuing on Google Subscription (Gemini 4 Hydrogen) until primary quota resets.',
+          });
+        }
+        this.spilloverNotified = false;
+        this.subFallbackNotified = true;
       }
-      this.spilloverNotified = false;
     } else if (route.reason === 'hybrid_spillover' && !this.spilloverNotified) {
       this.spilloverNotified = true;
       this.emitLocal({
@@ -694,10 +1222,11 @@ class Session {
     execFileSync('mkfifo', ['-m', '600', path.join(dir, 'in')]);
     const useApi = route.billing === 'api';
     const geminiApiKey = useApi ? getGeminiApiKey() : null;
-    // AGY's built-in catalog omits Gemini 4 Hydrogen and Carbon. Point API sessions (and ADC Carbon
-    // sessions) at the local gateway so AGY resolves and routes them cleanly.
+    // AGY's subscription backend supports Google Pro models directly via OAuth; point Gemini API
+    // billing sessions at the local gateway so API keys and thinking parameters route cleanly.
     const carbonTask = String(route.model ?? '').includes('carbon');
-    const useGateway = Boolean(carbonGatewayUrl) && (useApi || carbonTask);
+    const useGateway = Boolean(carbonGatewayUrl) && useApi;
+    const useAdcAuth = !useApi && carbonTask && !hasGoogleOAuthToken() && adcConfigured();
     const noProxy = [process.env.NO_PROXY, '127.0.0.1', 'localhost'].filter(Boolean).join(',');
     const env = {
       ...process.env,
@@ -705,15 +1234,16 @@ class Session {
       AGY_SESSION_ID: this.id,
       CLAUDE_CODE_SESSION_ID: this.id,
       ...(process.env.CCM_AGY_DIR ? { ANTIGRAVITY_APP_DATA_DIR: agyDataDir } : {}),
-      ...(!useApi && carbonTask && adcConfigured() ? { AGY_ADC_AUTH: '1' } : {}),
+      ...(useAdcAuth ? { AGY_ADC_AUTH: '1' } : {}),
       ...(useGateway ? { AGY_LLM_GATEWAY_URL: carbonGatewayUrl, NO_PROXY: noProxy, no_proxy: noProxy } : {}),
       ...(useApi && carbonGatewayUrl ? { GOOGLE_GEMINI_BASE_URL: carbonGatewayUrl } : {}),
     };
-    if (!(!useApi && carbonTask && adcConfigured())) delete env.AGY_ADC_AUTH;
+    if (!useAdcAuth) delete env.AGY_ADC_AUTH;
     if (!useGateway) delete env.AGY_LLM_GATEWAY_URL;
     if (!(useApi && carbonGatewayUrl)) delete env.GOOGLE_GEMINI_BASE_URL;
     if (geminiApiKey) env.GEMINI_API_KEY = geminiApiKey;
     else delete env.GEMINI_API_KEY;
+    applyProxyEnv(env, { requireLoopbackBypass: useGateway });
     spawn(process.execPath, [keeperJs, dir, this.cwd, claudeBin, ...args], { detached: true, stdio: 'ignore', env }).unref();
     this.started = true;
     this.attach();
@@ -736,6 +1266,7 @@ class Session {
     if (!this.emittedTools.size) return;
     const indices = [...this.emittedTools];
     this.emittedTools.clear();
+    this.emittedToolNames.clear();
     for (const idx of indices) {
       this.emitLocal({
         type: 'user',
@@ -800,7 +1331,7 @@ class Session {
       this.setStatus('limited');
       return;
     }
-    if (this.wakeupRetryTimer) {
+    if (this.wakeupRetryTimer || this.authRecoveryActive) {
       return;
     }
     const unhandledWakeup = this.findUnhandledTaskWakeup();
@@ -815,6 +1346,7 @@ class Session {
         if (this.tryHybridSpillover()) return;
       }
       if (this.tryHydrogenApiFallback(stderrStr)) return;
+      if (this.tryRecoverAuthFailure(stderrStr, true)) return;
       if (this.tryRecoverUnhandledWakeup(unhandledWakeup, stderrStr, true)) return;
       this.closeRunningTools(`agy exited (${code ?? signal})`);
       this.noteUnavailableCarbon(stderrStr);
@@ -1017,6 +1549,81 @@ class Session {
   }
 
   /**
+   * Automatically renews the Google OAuth session and retries/continues the interrupted turn
+   * when AGY fails with an authentication error (401 UNAUTHENTICATED, expired token, etc.).
+   */
+  tryRecoverAuthFailure(errorText, fromProcessExit = false) {
+    if (process.env.CCM_LEGACY_PROTO === '1') return false;
+    if (this.archived || this.interrupted || this.status === 'stopped') return false;
+    if (this.authRecoveryActive) return true;
+    if (!isAutoRenewEnabled()) return false;
+    if (this.activeBilling === 'api' || isGeminiApiActive()) return false;
+    const oauth = readGoogleOAuthInfo();
+    if (!oauth?.hasRefreshToken) return false;
+    if (!isAuthFailureText(errorText)) return false;
+    if (this.authRetryCount >= MAX_AUTH_RETRIES_PER_TURN) return false;
+
+    this.authRetryCount += 1;
+    this.authRecoveryActive = true;
+    if (fromProcessExit || this.link) {
+      this.closeRunningTools('Renewing Google login…', true);
+    }
+    this.emitLocal({
+      type: 'bridge',
+      subtype: 'note',
+      message: 'Google session token expired — renewing login and retrying…',
+    });
+    this.setStatus('working', 'Renewing Google login…');
+    if (this.link) {
+      this.idleExit = true;
+      this.link.kill();
+    }
+
+    (async () => {
+      try {
+        const res = await renewGoogleOAuth({ force: true, reason: 'session_auth_error' });
+        if (this.archived || this.interrupted || this.status === 'stopped') return;
+        if (!res.ok) {
+          this.authRecoveryActive = false;
+          const msg = res.needsRelogin
+            ? `Google login expired (${res.error || 're-authentication required'}). Open Settings to log in again.`
+            : `Google login auto-renewal failed: ${res.error || errorText}`;
+          this.emitLocal({ type: 'bridge', subtype: 'error', message: msg });
+          this.setStatus('error', res.needsRelogin ? 'Google login expired — sign in again' : 'Google login renewal failed');
+          return;
+        }
+        const retryPrompt = (!this.cliSessionId || !this.turnProducedSideEffects) && this.lastTurnPrompt
+          ? this.lastTurnPrompt
+          : 'Google authentication has been renewed. Continue where you left off.';
+        this.emitLocal({ type: 'bridge', subtype: 'note', message: 'Google login renewed automatically — continuing.' });
+        this.turnHadText = false;
+        this.endedWithAgentResponse = false;
+        this.turnStartedAt = Date.now();
+        this.turnHadStepUsage = false;
+        this.turnProducedSideEffects = false;
+        this.restartAfterTurn = false;
+        this.lastErrorResultAt = 0;
+        if (!this.link) {
+          this.idleExit = false;
+          this.ensureProcess();
+        }
+        this.writeCli({
+          event: 'user',
+          message: { role: 'user', content: [{ type: 'text', text: retryPrompt }] },
+        });
+        this.authRecoveryActive = false;
+        this.setStatus('working', 'Continuing after login renewal');
+      } catch (e) {
+        this.authRecoveryActive = false;
+        if (this.archived || this.interrupted || this.status === 'stopped') return;
+        this.emitLocal({ type: 'bridge', subtype: 'error', message: `Google login auto-renewal failed: ${e?.message || e}` });
+        this.setStatus('error', 'Google login renewal failed');
+      }
+    })();
+    return true;
+  }
+
+  /**
    * Explains when Gemini 4 Carbon or Gemini 4 Hydrogen needs ADC or a Gemini API key instead of
    * leaving only a raw CLI rejection message.
    */
@@ -1034,9 +1641,7 @@ class Session {
     if (this.carbonNoticeShown) return;
     if (!/gemini-4-carbon/.test(text) || !/not recognized|effort is not supported/i.test(text)) return;
     this.carbonNoticeShown = true;
-    const message = adcConfigured()
-      ? 'Gemini 4 Carbon is not in AGY’s model list for this account, even with Application Default Credentials (ADC). AGY only includes Carbon for plans that have it. Argon, Flash, and 4 Hydrogen (with a Gemini API key) work.'
-      : 'Gemini 4 Carbon is not available to AGY with this sign-in. AGY lists it only for Application Default Credentials (ADC) sign-in that includes Carbon, or via a Gemini API key. Pick 4 Hydrogen, Argon, or Flash, or sign in with ADC on this machine.';
+    const message = 'Gemini 4 Carbon is not available on this Google subscription plan. Switch models or add a Gemini API key in Settings › AGY account (Hybrid or Gemini API mode).';
     this.emitLocal({ type: 'bridge', subtype: 'note', message });
   }
 
@@ -1080,6 +1685,7 @@ class Session {
    * but whose child process is still running and blocking the sequential stream-json emitter.
    */
   checkStuckTools() {
+    this.syncSwarmState();
     if (this.status !== 'working' || !this.link) {
       this.stuckToolDetectedAt = null;
       return;
@@ -1100,6 +1706,11 @@ class Session {
           }
         }
       }
+      return;
+    }
+
+    if ([...this.emittedTools].every((idx) => SWARM_TOOLS.has(this.emittedToolNames.get(idx)))) {
+      this.stuckToolDetectedAt = null;
       return;
     }
 
@@ -1383,6 +1994,7 @@ class Session {
         }
         if (!this.emittedTools.has(idx)) {
           this.emittedTools.add(idx);
+          this.emittedToolNames.set(idx, toolName);
           this.turnProducedSideEffects = true;
           const priorThinking = idx > 0 ? this.readStepThinking(idx - 1) : null;
           const content = [];
@@ -1403,6 +2015,7 @@ class Session {
         }
         if (su.state === 'DONE' || su.state === 'ERROR' || su.state === 'CANCELED') {
           this.emittedTools.delete(idx);
+          this.emittedToolNames.delete(idx);
           const isErr = su.state === 'ERROR' || !!su.tool_info?.error;
           const outText = isErr
             ? (su.tool_info?.error?.message || su.tool_info?.output || 'Tool error')
@@ -1446,6 +2059,7 @@ class Session {
               }],
             },
           });
+          if (SWARM_TOOLS.has(toolName)) this.syncSwarmState(true);
         }
         return;
       }
@@ -1461,6 +2075,17 @@ class Session {
       if (res.conversation_id && !this.cliSessionId) {
         this.cliSessionId = res.conversation_id;
         this.persistMeta();
+      }
+      // When tearing down an AGY process (idle timeout, restart, stop, or interrupt),
+      // agy.bin flushes a final shutdown `result` echoing the prior turn's response and
+      // cumulative session usage. Drop it so it never duplicates the reply or tokens.
+      if (this.idleExit || this.status === 'stopped' || this.interrupted) {
+        this.stepText.clear();
+        this.turnHadText = false;
+        this.endedWithAgentResponse = false;
+        this.turnHadStepUsage = false;
+        this.turnStartedAt = 0;
+        return;
       }
       for (const [idx, text] of this.stepText.entries()) {
         if (text) {
@@ -1485,6 +2110,15 @@ class Session {
       let isError = res.status ? res.status !== 'SUCCESS' : !!res.error;
       const rawErrorText = String(res.error || (res.status === 'ERROR' ? res.response : '') || '');
       if (isError && /stream input cancelled/i.test(rawErrorText) && (this.idleExit || this.status === 'idle' || this.status === 'stopped' || this.interrupted)) {
+        this.turnHadText = false;
+        this.endedWithAgentResponse = false;
+        this.turnHadStepUsage = false;
+        this.turnStartedAt = 0;
+        return;
+      }
+      const resText = typeof res.response === 'string' ? res.response.trim() : '';
+      const noTurnActivity = !this.turnHadText && !this.endedWithAgentResponse && this.stepText.size === 0 && this.emittedTools.size === 0 && this.turnStartedAt === 0;
+      if (!isError && this.status === 'idle' && noTurnActivity && (!resText || resText === this.lastResultResponse || resText === this.lastAssistantText)) {
         this.turnHadText = false;
         this.endedWithAgentResponse = false;
         this.turnHadStepUsage = false;
@@ -1526,6 +2160,7 @@ class Session {
 
       const errText = isError ? rawErrorText : '';
       if (isError && this.tryHydrogenApiFallback(rawErrorText)) return;
+      if (isError && this.tryRecoverAuthFailure(rawErrorText, false)) return;
       if (!isRateLimit && this.tryRecoverUnhandledWakeup(unhandledWakeup, rawErrorText, isError)) {
         if (isError) this.lastErrorResultAt = Date.now();
         this.turnHadText = false;
@@ -1592,6 +2227,13 @@ class Session {
         total_cost_usd: 0,
         ...(turnUsage ? { usage: turnUsage } : {}),
       });
+      if (!isError) {
+        this.authRetryCount = 0;
+        if (this.activeBilling !== 'api' && !isGeminiApiActive()) {
+          clearOAuthRenewalError(true);
+        }
+      }
+      this.syncSwarmState();
       refreshAgyLimits(true);
     }
   }
@@ -1626,8 +2268,8 @@ class Session {
     }
 
     msg = slimEvent(msg, this.id);
-    this.record(msg);
-    sendToSubscribers(this.id, { ev: 'cli', sid: this.id, msg });
+    const seq = this.record(msg);
+    sendToSubscribers(this.id, { ev: 'cli', sid: this.id, ...(seq != null ? { seq } : {}), msg });
 
     if (msg.type === 'control_request' && msg.request?.subtype === 'can_use_tool') {
       this.pending.set(msg.request_id, msg);
@@ -1638,17 +2280,36 @@ class Session {
       if (this.pending.size === 0 && this.status === 'needs_approval') this.setStatus('working');
     } else if (msg.type === 'assistant') {
       if (msg.error === 'rate_limit') {
-        const activeModel = this.currentModel ?? this.model ?? 'agy';
+        const activeModel = this.effectiveModel ?? this.currentModel ?? this.model ?? 'agy';
         const hasKnownLimits = Array.isArray(limits?.windows) && limits.windows.length > 0;
         if (!hasKnownLimits || isModelQuotaExhausted(activeModel, limits)) {
           this.limitHit = true;
         }
       }
-      const tool = msg.message?.content?.find((c) => c.type === 'tool_use');
-      const text = msg.message?.content?.find((c) => c.type === 'text');
+      const content = Array.isArray(msg.message?.content) ? msg.message.content : [];
+      const toolBlocks = content.filter((c) => c?.type === 'tool_use');
+      let stepsUpdated = false;
+      for (const tb of toolBlocks) {
+        const parsed = normalizeSteps(tb.name, tb.input);
+        if (parsed !== null) {
+          this.steps = parsed;
+          stepsUpdated = true;
+        }
+      }
+      const tool = toolBlocks.find((c) => c.name !== 'update_steps' && c.name !== 'TodoWrite') ?? toolBlocks[0];
+      const text = content.find((c) => c?.type === 'text');
+      if (text?.text?.trim()) this.lastAssistantText = text.text.trim();
       if (tool || text) this.turnProducedSideEffects = true;
       if (this.status !== 'needs_approval' && (tool || text)) {
-        this.setStatus('working', tool ? `${tool.name}: ${describeInput(tool.input)}` : text.text.slice(0, 120));
+        const activity = tool
+          ? ((tool.name === 'update_steps' || tool.name === 'TodoWrite')
+            ? (formatStepsActivity(this.steps) || 'Updating steps')
+            : `${tool.name}: ${describeInput(tool.input)}`)
+          : text.text.slice(0, 120);
+        this.setStatus('working', activity);
+      } else if (stepsUpdated) {
+        this.persistMeta();
+        broadcast({ ev: 'session', session: this.summary() });
       }
     } else if (msg.type === 'result') {
       this.addCost(msg.total_cost_usd);
@@ -1661,6 +2322,9 @@ class Session {
       if (!msg.is_error) {
         this.lastTurnPrompt = null;
         this.lastTurnLegacyContent = null;
+        if (typeof msg.result === 'string' && msg.result.trim()) {
+          this.lastResultResponse = msg.result.trim();
+        }
       }
       this.turnProducedSideEffects = false;
       const waiting = this.background.length ? `In the background: ${this.background[0].description}` : 'Waiting for you';
@@ -1676,8 +2340,43 @@ class Session {
   // Events the bridge itself adds to a transcript (errors, user prompts).
   emitLocal(msg) {
     msg = slimEvent(msg, this.id);
-    this.record(msg);
-    sendToSubscribers(this.id, { ev: 'cli', sid: this.id, msg });
+    const seq = this.record(msg);
+    sendToSubscribers(this.id, { ev: 'cli', sid: this.id, ...(seq != null ? { seq } : {}), msg });
+  }
+
+  /** Responds to `/models` (or bare `/model`) using the live discovered model catalog, falling back to CLI print mode if empty. */
+  async handleModelsSlashCommand() {
+    const catalog = await refreshAgyModels(true);
+    if (!catalog?.models?.length) {
+      this.runSlashCommand('/models');
+      return;
+    }
+    const lines = catalog.models.map((m) => {
+      const effStr = m.efforts?.length ? ` [${m.efforts.map((e) => e.id).join(', ')}]` : ' [fixed]';
+      return `- ${m.id} — ${m.label}${effStr}`;
+    });
+    const reply = `Available models:\n${lines.join('\n')}`;
+    this.onCliMessage({
+      type: 'assistant',
+      uuid: `slash-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      cwd: this.cwd,
+      message: {
+        id: `${this.id}-slash-${Date.now()}`,
+        model: this.currentModel ?? this.model ?? 'agy',
+        role: 'assistant',
+        content: [{ type: 'text', text: reply }],
+      },
+    });
+    this.onCliMessage({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: reply,
+      duration_ms: 0,
+      num_turns: 1,
+      total_cost_usd: 0,
+    });
   }
 
   /** Executes built-in agy CLI slash commands (/usage, /quota, /models, /skills, etc.) that run as one-shot print commands. */
@@ -1701,6 +2400,7 @@ class Session {
     }
     if (geminiApiKey) env.GEMINI_API_KEY = geminiApiKey;
     else delete env.GEMINI_API_KEY;
+    applyProxyEnv(env, { requireLoopbackBypass: Boolean(useApi && carbonGatewayUrl) });
     const slashProc = execFile(claudeBin, args, {
       cwd: this.cwd,
       timeout: 30_000,
@@ -1727,6 +2427,7 @@ class Session {
       if (!isError && isModelsCmd && reply && carbonGatewayUrl) {
         const extra = [];
         if (getGeminiApiKey() && !/gemini-4-hydrogen/i.test(reply)) extra.push('gemini-4-hydrogen (Gemini API)');
+        if (getGeminiApiKey() && !/gemini-4-neon/i.test(reply)) extra.push('gemini-4-neon (Gemini API)');
         if ((adcConfigured() || getGeminiApiKey()) && !/gemini-4-carbon/i.test(reply)) extra.push('gemini-4-carbon');
         if (extra.length) reply = `${reply}\nBridge gateway models: ${extra.join(', ')}`;
       }
@@ -1757,51 +2458,96 @@ class Session {
     try { slashProc.stdin?.end(); } catch {}
   }
 
-  sendUser(text, attachments = []) {
+  setSwarmMode(on) {
+    this.swarmMode = !!on;
+    this.emitLocal({
+      type: 'bridge',
+      subtype: 'note',
+      message: this.swarmMode
+        ? 'Swarm mode enabled for the next message.'
+        : 'Swarm mode turned off.',
+    });
+    this.setStatus(this.status);
+  }
+
+  setSkill(skill) {
+    const next = typeof skill === 'string' && skill.trim() ? skill.trim() : null;
+    this.skill = next;
+    this.emitLocal({
+      type: 'bridge',
+      subtype: 'note',
+      message: next ? `Skill pinned: ${next}` : 'Skill: Auto (cleared)',
+    });
+    this.setStatus(this.status);
+  }
+
+  /**
+   * Collects unanswered local user prompts since the last completed turn or assistant output
+   * (excluding local-only slash toggles), skipping prompts already recorded unanswered in AGY's transcript.
+   */
+  collectPriorUnansweredPrompts() {
+    if (process.env.CCM_LEGACY_PROTO === '1') return [];
+    const collected = [];
+    for (let i = this.events.length - 1; i >= 0; i--) {
+      const e = this.events[i];
+      if (e.type === 'result' && !e.is_error) break;
+      if (e.type === 'assistant' && Array.isArray(e.message?.content) &&
+          e.message.content.some((b) => (b?.type === 'text' && b.text?.trim()) || b?.type === 'tool_use')) {
+        break;
+      }
+      if (e.type === 'user' && e.local && typeof e.message?.content === 'string') {
+        const msg = e.message.content.trim();
+        if (!msg) continue;
+        if (/^\/(?:model|fast(?:mode)?|yolo|effort|swarm)(?:\s+(?:on|off|default|auto|low|medium|high|xhigh|max))?$/i.test(msg)) continue;
+        if (/^\/skill(?:\s+\S+)?$/i.test(msg)) continue;
+        collected.unshift(msg);
+      }
+    }
+    if (!collected.length || !this.cliSessionId) return collected;
+    const file = findCliTranscript(this.cliSessionId);
+    if (!file || !fs.existsSync(file)) return collected;
+    try {
+      const tail = readJsonl(file).slice(-40);
+      const pendingInCli = new Set();
+      for (let i = tail.length - 1; i >= 0; i--) {
+        const r = tail[i];
+        if (r?.type === 'PLANNER_RESPONSE') break;
+        if (r?.type === 'USER_INPUT') {
+          const stripped = stripUserRequestTags(r.content ?? '');
+          if (stripped) pendingInCli.add(stripped);
+        }
+      }
+      return collected.filter((p) => !pendingInCli.has(p));
+    } catch {
+      return collected;
+    }
+  }
+
+  sendUser(text, attachments = [], options = {}) {
     this.clearResume();
     this.cancelWakeupRetry();
+    this.authRecoveryActive = false;
+    this.authRetryCount = 0;
     this.lastErrorResultAt = 0;
     const saved = this.saveAttachments(attachments);
     const trimmed = String(text ?? '').trim();
+    const modelsCmd = !saved.length && trimmed.match(/^\/models(?:\s+.*)?$/i);
+    if (modelsCmd) {
+      this.emitLocal({ type: 'user', message: { role: 'user', content: text }, local: true });
+      this.setStatus('working', trimmed);
+      this.handleModelsSlashCommand();
+      return;
+    }
     const modelCmd = !saved.length && trimmed.match(/^\/model(?:\s+(.*))?$/i);
     if (modelCmd) {
       this.emitLocal({ type: 'user', message: { role: 'user', content: text }, local: true });
       const arg = (modelCmd[1] ?? '').trim();
       if (!arg) {
         this.setStatus('working', trimmed);
-        this.runSlashCommand('/models');
+        this.handleModelsSlashCommand();
         return;
       }
-      const aliases = {
-        default: null,
-        auto: null,
-        hydrogen: 'gemini-4-hydrogen',
-        '4-hydrogen': 'gemini-4-hydrogen',
-        'gemini-4-hydrogen': 'gemini-4-hydrogen',
-        carbon: 'gemini-4-carbon',
-        'gemini-4-carbon': 'gemini-4-carbon',
-        argon: 'gemini-4-argon',
-        'gemini-4-argon': 'gemini-4-argon',
-        flash: 'gemini-3.8-flash',
-        'gemini-3.8-flash': 'gemini-3.8-flash',
-        '3.8-flash': 'gemini-3.8-flash',
-        'flash-3.8': 'gemini-3.8-flash',
-        '3.7-flash': 'gemini-3.7-flash',
-        'flash-3.7': 'gemini-3.7-flash',
-        'gemini-3.7-flash': 'gemini-3.7-flash',
-        '3.1-pro': 'gemini-3.1-pro',
-        'pro-3.1': 'gemini-3.1-pro',
-        'gemini-3.1-pro': 'gemini-3.1-pro',
-        opus: 'claude-opus-5-5',
-        'claude-opus-5-5': 'claude-opus-5-5',
-        sonnet: 'claude-sonnet-5-5',
-        'claude-sonnet-5-5': 'claude-sonnet-5-5',
-        'gpt-oss': 'gpt-oss-120b',
-        'gpt-oss-120b': 'gpt-oss-120b',
-      };
-      const resolved = Object.prototype.hasOwnProperty.call(aliases, arg.toLowerCase())
-        ? aliases[arg.toLowerCase()]
-        : arg;
+      const resolved = resolveCatalogModelQuery(modelsCatalog, arg);
       this.setModel(resolved);
       return;
     }
@@ -1834,14 +2580,76 @@ class Session {
     const effortCmd = !saved.length && trimmed.match(/^\/effort(?:\s+(.*))?$/i);
     if (effortCmd) {
       const arg = (effortCmd[1] ?? '').trim().toLowerCase();
-      if (arg && ['low', 'medium', 'high', 'xhigh', 'max', 'default', 'auto'].includes(arg)) {
+      if (arg && (arg === 'default' || arg === 'auto' || isSupportedEffortInCatalog(modelsCatalog, arg))) {
         this.emitLocal({ type: 'user', message: { role: 'user', content: text }, local: true });
-        this.setEffort(arg === 'default' || arg === 'auto' ? null : arg);
+        this.setEffort(arg === 'default' || arg === 'auto' ? null : normalizeEffortId(arg));
         return;
       }
     }
+    let useSwarm = Boolean(options?.swarm || this.swarmMode);
+    let activeSkill = typeof options?.skill === 'string' && options.skill.trim() ? options.skill.trim() : this.skill;
+    const skillCmd = !saved.length && trimmed.match(/^\/skill(?:\s+([\s\S]*))?$/i);
+    if (skillCmd) {
+      const arg = (skillCmd[1] ?? '').trim();
+      const lower = arg.toLowerCase();
+      if (!arg) {
+        this.emitLocal({ type: 'user', message: { role: 'user', content: text }, local: true });
+        const available = listSkills(this.cwd);
+        const listLines = available.slice(0, 20).map((sk) => `- ${sk.name} (${sk.scope})`).join('\n');
+        this.emitLocal({
+          type: 'bridge',
+          subtype: 'note',
+          message: `Current skill: ${this.skill || 'Auto'}${listLines ? `\nAvailable skills:\n${listLines}` : ''}`,
+        });
+        return;
+      }
+      if (['off', 'auto', 'clear', 'none', 'default'].includes(lower)) {
+        this.emitLocal({ type: 'user', message: { role: 'user', content: text }, local: true });
+        this.setSkill(null);
+        return;
+      }
+      const m = arg.match(/^([^\s]+)(?:\s+([\s\S]+))?$/);
+      const chosen = m[1].trim();
+      const rest = (m[2] ?? '').trim();
+      const matched = listSkills(this.cwd).find((sk) => sk.name.toLowerCase() === chosen.toLowerCase());
+      const canonical = matched ? matched.name : chosen;
+      if (!rest) {
+        this.emitLocal({ type: 'user', message: { role: 'user', content: text }, local: true });
+        this.setSkill(canonical);
+        return;
+      }
+      this.skill = canonical;
+      activeSkill = canonical;
+      text = rest;
+    }
+    const swarmCmd = !saved.length && trimmed.match(/^\/swarm(?:\s+([\s\S]*))?$/i);
+    if (swarmCmd) {
+      const arg = (swarmCmd[1] ?? '').trim();
+      const lower = arg.toLowerCase();
+      if (!arg || lower === 'on' || lower === 'off') {
+        this.emitLocal({ type: 'user', message: { role: 'user', content: text }, local: true });
+        if (!arg) {
+          const state = this.readSwarmFull();
+          if (state?.summary?.members?.length) {
+            const lines = state.summary.members.map((m) => `- ${m.name} (${m.role}): ${m.status}${m.activity ? ` — ${m.activity}` : ''}`);
+            this.emitLocal({
+              type: 'bridge',
+              subtype: 'note',
+              message: `Swarm${state.summary.title ? ` (${state.summary.title})` : ''}: ${state.summary.working} working, ${state.summary.waiting} waiting\n${lines.join('\n')}`,
+            });
+          } else {
+            this.setSwarmMode(!this.swarmMode);
+          }
+        } else {
+          this.setSwarmMode(lower === 'on');
+        }
+        return;
+      }
+      useSwarm = true;
+      text = arg;
+    }
     // Built-in CLI slash commands cannot be sent over stream-json stdin in agy; run them via one-shot print mode.
-    if (!saved.length && /^\/(usage|quota|credits|models|agents|skills|permissions|effort|help|config|changelog)(\s|$)/i.test(trimmed)) {
+    if (!saved.length && /^\/(usage|quota|credits|agents|skills|permissions|effort|help|config|changelog)(\s|$)/i.test(trimmed)) {
       this.emitLocal({ type: 'user', message: { role: 'user', content: text }, local: true });
       this.setStatus('working', trimmed);
       this.runSlashCommand(trimmed);
@@ -1850,39 +2658,50 @@ class Session {
 
     if (this.link && !this.idleExit) {
       const desired = this.resolveSessionRouting();
-      if (this.activeBilling && desired.billing !== this.activeBilling) {
+      const cur = this.resolveAgyModelEffort(this.effectiveModel, this.effort, this.activeBilling ?? 'sub');
+      const next = this.resolveAgyModelEffort(desired.model, desired.effort, desired.billing);
+      if ((this.activeBilling && desired.billing !== this.activeBilling) || cur.model !== next.model) {
         this.idleExit = true;
         this.link.kill();
       }
     }
-    // If earlier prompts in this task failed before AGY ever created a conversation (e.g. model/auth error
-    // on turn 1 before switching models), include them as context so AGY still sees the original request.
-    let priorUnansweredPrompts = [];
-    if (process.env.CCM_LEGACY_PROTO !== '1' && !this.cliSessionId && !this.events.some((e) => e.type === 'assistant')) {
-      priorUnansweredPrompts = this.events
-        .filter((e) => e.type === 'user' && e.local && typeof e.message?.content === 'string' && e.message.content.trim())
-        .map((e) => e.message.content.trim());
-    }
+    const priorUnansweredPrompts = this.collectPriorUnansweredPrompts();
     this.ensureProcess();
     let promptText = text;
+    if (useSwarm && process.env.CCM_LEGACY_PROTO !== '1') {
+      promptText = `${SWARM_DIRECTIVE}\n\n${promptText}`;
+    }
+    if (activeSkill) {
+      const skillDirective = formatSkillDirective(activeSkill, this.cwd);
+      if (skillDirective) promptText = `${skillDirective}\n\n${promptText}`;
+    }
     if (priorUnansweredPrompts.length) {
       const earlier = priorUnansweredPrompts.map((p) => `- ${p}`).join('\n');
-      promptText = `[Earlier messages in this task before the session started:\n${earlier}\n]\n\n${text}`;
+      const label = this.cliSessionId
+        ? 'Earlier message(s) in this task whose turn failed before a reply'
+        : 'Earlier messages in this task before the session started';
+      promptText = `[${label}:\n${earlier}\n]\n\n${promptText}`;
     }
-    let legacyContent = text;
+    let legacyContent = activeSkill ? promptText : text;
     if (saved.length) {
       const list = saved.map((a) => `- ${a.path} (${a.mime}, ${formatBytes(a.size)})`).join('\n');
-      promptText = `${text || 'See the attached files.'}\n\nAttached files, saved on this machine (use read_file to read or view them):\n${list}`;
+      const basePrompt = promptText || 'See the attached files.';
+      promptText = `${basePrompt}\n\nAttached files, saved on this machine (use read_file to read or view them):\n${list}`;
       legacyContent = [
         { type: 'text', text: promptText },
         ...saved.filter((a) => a.inline).map((a) => ({ type: 'image', source: { type: 'base64', media_type: a.mime, data: a.data } })),
       ];
     }
+    // Consume the one-shot swarm toggle once dispatched (setStatus('working') below persists & broadcasts).
+    if (this.swarmMode && process.env.CCM_LEGACY_PROTO !== '1') {
+      this.swarmMode = false;
+    }
     // The stored copy keeps file names, not file contents.
     this.emitLocal({
-      type: 'user', message: { role: 'user', content: text }, local: true,
+      type: 'user', message: { role: 'user', content: (swarmCmd || skillCmd) ? trimmed : text }, local: true,
       ...(saved.length ? { attachments: saved.map(({ name, mime, size, path: p }) => ({ name, mime, size, path: p })) } : {}),
     });
+    if (this.status !== 'working') this.steps = [];
     this.turnHadText = false;
     this.endedWithAgentResponse = false;
     this.turnStartedAt = Date.now();
@@ -1925,6 +2744,7 @@ class Session {
    */
   async moveTo(dir) {
     const target = path.resolve(String(dir ?? '').replace(/^~(?=$|\/)/, os.homedir()));
+    if (isChrootHomePath(target)) await ensureChrootHomeAccess(target);
     if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) throw new Error(`Not a folder: ${target}`);
     if (target === this.cwd) return;
     if (['working', 'needs_approval'].includes(this.status) || this.background.length) {
@@ -1962,7 +2782,7 @@ class Session {
 
   restartProcessForNextTurn() {
     if (!this.link) return;
-    if (this.status === 'working' || this.status === 'needs_approval') {
+    if (this.status === 'working' || this.status === 'needs_approval' || this.background.length || this.hasActiveSwarmWorkers()) {
       this.restartAfterTurn = true;
     } else {
       this.idleExit = true;
@@ -1989,6 +2809,26 @@ class Session {
     this.model = model || null;
     this.currentModel = this.model;
     this.effectiveModel = this.model;
+    const targetSubModel = this.model ?? 'agy';
+    const nextBucket = effectiveBucketForModel(targetSubModel, limits?.windows);
+    if (this.bucketExhaustedUntil[nextBucket] && limits?.windows?.length &&
+        !isModelQuotaExhausted(targetSubModel, limits)) {
+      delete this.bucketExhaustedUntil[nextBucket];
+    }
+    this.subFallbackNotified = false;
+    if (!this.isBucketExhausted(targetSubModel, limits)) {
+      this.spilloverNotified = false;
+    }
+    if (!['working', 'needs_approval'].includes(this.status)) {
+      const desired = this.resolveSessionRouting();
+      if (this.activeBilling || desired.model !== this.model) {
+        this.activeBilling = desired.billing;
+        this.effectiveModel = desired.model ?? this.model;
+      }
+      if (desired.billing === 'sub' && desired.reason === 'subscription') {
+        this.spilloverNotified = false;
+      }
+    }
     if (process.env.CCM_LEGACY_PROTO !== '1') {
       this.restartProcessForNextTurn();
     }
@@ -2009,6 +2849,7 @@ class Session {
 
   interrupt() {
     this.cancelWakeupRetry();
+    this.authRecoveryActive = false;
     if (process.env.CCM_LEGACY_PROTO === '1') {
       this.writeCli({ type: 'control_request', request_id: `int-${randomUUID()}`, request: { subtype: 'interrupt' } });
       return;
@@ -2041,39 +2882,8 @@ class Session {
     this.costUsd = this.costBase + total;
   }
 
-  /**
-   * When Hybrid mode is active and a Google Subscription turn hits a usage/rate limit,
-   * automatically switches the session to Gemini API (Gemini 4 Hydrogen) and continues
-   * without losing the user's turn — unless the daily API budget cap has been reached.
-   */
-  tryHybridSpillover() {
-    if (process.env.CCM_LEGACY_PROTO === '1') return false;
-    if (getConfiguredProvider() !== 'hybrid' || this.activeBilling !== 'sub') return false;
-    const apiKey = getGeminiApiKey();
-    if (!apiKey) return false;
-    const cap = getDailyApiLimitUsd();
-    const spent = cap > 0 ? todayApiCostUsd() : 0;
-    if (cap > 0 && spent >= cap) {
-      this.emitLocal({
-        type: 'bridge',
-        subtype: 'note',
-        message: `Daily Gemini API cap ($${cap.toFixed(2)}) reached ($${spent.toFixed(2)} used today) — waiting for Google subscription quota reset.`,
-      });
-      return false;
-    }
-    const now = Date.now();
-    const activeModel = this.currentModel ?? this.model ?? 'agy';
-    const modelWin = windowForModel(activeModel, limits?.windows);
-    const winResetAt = modelWin?.resetsAt > now ? modelWin.resetsAt : null;
-    const resetAt = this.rejectedResetAt > now ? this.rejectedResetAt : winResetAt;
-    this.hybridSpilloverUntil = resetAt ? resetAt + LIMIT_GRACE_MS : now + 30 * 60_000;
-    this.spilloverNotified = true;
-    this.emitLocal({
-      type: 'bridge',
-      subtype: 'note',
-      message: 'Subscription limit reached — continuing on Gemini API (Gemini 4 Hydrogen) until subscription quota resets.',
-    });
-
+  /** Kills the current CLI process (forcing fresh route resolution on respawn) and replays the interrupted turn. */
+  relaunchInterruptedTurn(activity) {
     const useContinue = Boolean(this.turnProducedSideEffects && this.cliSessionId);
     const retryPrompt = useContinue ? 'Continue where you left off.' : (this.lastTurnPrompt || CONTINUE_PROMPT);
     this.turnHadText = false;
@@ -2092,8 +2902,57 @@ class Session {
       event: 'user',
       message: { role: 'user', content: [{ type: 'text', text: retryPrompt }] },
     });
-    this.setStatus('working', 'Continuing on Gemini API (4 Hydrogen)…');
+    this.setStatus('working', activity);
     return true;
+  }
+
+  /**
+   * When Hybrid mode is active and a Google Subscription turn hits a usage/rate limit,
+   * cascades cleanly: primary subscription model -> Gemini 4 Hydrogen subscription ->
+   * Gemini API (unless the daily API budget cap has been reached).
+   */
+  tryHybridSpillover() {
+    if (process.env.CCM_LEGACY_PROTO === '1') return false;
+    if (getConfiguredProvider() !== 'hybrid' || this.activeBilling !== 'sub') return false;
+    const now = Date.now();
+    const failedModel = this.effectiveModel ?? this.currentModel ?? this.model ?? 'agy';
+    const failedBucket = effectiveBucketForModel(failedModel, limits?.windows);
+    const modelWin = windowForModel(failedModel, limits?.windows);
+    const winResetAt = modelWin?.resetsAt > now ? modelWin.resetsAt : null;
+    const resetAt = this.rejectedResetAt > now ? this.rejectedResetAt : winResetAt;
+    this.bucketExhaustedUntil[failedBucket] = resetAt ? resetAt + LIMIT_GRACE_MS : now + 30 * 60_000;
+
+    const nextRoute = this.resolveSessionRouting();
+    if (nextRoute.reason === 'hybrid_sub_fallback') {
+      this.subFallbackNotified = true;
+      this.emitLocal({
+        type: 'bridge',
+        subtype: 'note',
+        message: 'Subscription limit reached — continuing on Google Subscription (Gemini 4 Hydrogen) until primary quota resets.',
+      });
+      return this.relaunchInterruptedTurn('Continuing on Google Subscription (4 Hydrogen)…');
+    }
+    if (nextRoute.reason === 'api_cap_reached') {
+      const cap = getDailyApiLimitUsd();
+      const spent = todayApiCostUsd();
+      this.emitLocal({
+        type: 'bridge',
+        subtype: 'note',
+        message: `Daily Gemini API cap ($${cap.toFixed(2)}) reached ($${spent.toFixed(2)} used today) — waiting for Google subscription quota reset.`,
+      });
+      return false;
+    }
+    if (nextRoute.billing !== 'api') return false;
+
+    this.spilloverNotified = true;
+    const baseModel = this.model ? String(this.model).replace(/-(low|medium|high|xhigh)$/, '') : null;
+    const spilloverLabel = baseModel === 'gemini-4-carbon' ? 'Gemini 4 Carbon' : 'Gemini 4 Hydrogen';
+    this.emitLocal({
+      type: 'bridge',
+      subtype: 'note',
+      message: `Subscription limit reached — continuing on Gemini API (${spilloverLabel}) until subscription quota resets.`,
+    });
+    return this.relaunchInterruptedTurn(`Continuing on Gemini API (${spilloverLabel})…`);
   }
 
   /** The turn ended because a usage limit was reached: wait for it to reset. */
@@ -2133,6 +2992,7 @@ class Session {
   stop() {
     this.clearResume();
     this.cancelWakeupRetry();
+    this.authRecoveryActive = false;
     this.afterExit.length = 0;
     this.idleExit = false;
     this.restartAfterTurn = false;
@@ -2613,7 +3473,7 @@ function cliSessionInfo(file, sessionId = null) {
 
 /** CLI sessions on this machine that the bridge isn't already tracking, newest first. */
 function listCliSessions(limit = 50) {
-  const trackedCliIds = new Set();
+  const trackedCliIds = new Set(collectSwarmWorkerIds());
   for (const s of sessions.values()) {
     trackedCliIds.add(s.id);
     if (s.cliSessionId) trackedCliIds.add(s.cliSessionId);
@@ -2674,6 +3534,10 @@ function importCliSession(id) {
   const events = rawEvents.filter((e) => !(e.type === 'assistant' && Array.isArray(e.message?.content) && e.message.content.length === 0));
   events.push({ type: 'bridge', subtype: 'note', message: 'Resumed from AGY CLI. New messages continue this session.' });
   s.events = events.slice(-MAX_EVENTS);
+  const baseSeq = events.length - s.events.length + 1;
+  s.seqEvents = s.events.map((ev, idx) => ({ seq: baseSeq + idx, msg: ev }));
+  s.lastSeq = events.length;
+  s.steps = extractLatestStepsFromEvents(s.events);
   fs.writeFileSync(s.logFile, [...rawEvents, events.at(-1)].map((e) => JSON.stringify(e) + '\n').join(''));
   sessions.set(id, s);
   s.persistMeta();
@@ -2686,6 +3550,16 @@ const limitsFile = path.join(stateDir, 'limits.json');
 let limits = null;
 try { limits = JSON.parse(fs.readFileSync(limitsFile, 'utf8')); } catch {}
 
+/** Maps a model name to its quota bucket so spillover on one bucket does not block another. */
+function quotaBucketForModel(model) {
+  const m = (model || '').toLowerCase();
+  if (m.startsWith('claude-') || m.startsWith('gpt-')) return '3p';
+  if (m.includes('argon')) return 'gemini-argon';
+  if (m.includes('carbon')) return 'gemini-carbon';
+  if (m.includes('neon')) return 'gemini-neon';
+  return 'gemini';
+}
+
 /** Returns the most relevant quota window for model (or default Gemini model). */
 function windowForModel(model, windows) {
   if (!Array.isArray(windows) || !windows.length) return null;
@@ -2695,15 +3569,19 @@ function windowForModel(model, windows) {
     matching = windows.filter((w) => w.id.startsWith('3p-') || w.id === 'five_hour' || w.id.startsWith('seven_day'));
   } else if (m.includes('carbon')) {
     matching = windows.filter((w) => w.id.includes('carbon'));
-    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-'));
+    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('neon'));
   } else if (m.includes('argon')) {
     matching = windows.filter((w) => w.id.includes('argon'));
+    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('carbon') && !w.id.includes('neon'));
+  } else if (m.includes('neon')) {
+    matching = windows.filter((w) => w.id.includes('neon'));
+    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon'));
     if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-'));
   } else if (m.startsWith('gemini-')) {
-    matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon'));
+    matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('neon'));
     if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-'));
   } else {
-    matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon'));
+    matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('neon'));
     if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-'));
     if (!matching.length) matching = windows.filter((w) => !w.id.startsWith('3p-'));
   }
@@ -2722,20 +3600,66 @@ function isModelQuotaExhausted(model, limitsObj) {
   return (win.utilization ?? 0) >= 1;
 }
 
-/** Keeps Hybrid sessions synced when live quota windows report a reset or updated reset timestamp. */
+function probeModelForBucket(bucket, sessionModel) {
+  if (sessionModel && quotaBucketForModel(sessionModel) === bucket) return sessionModel;
+  if (bucket === '3p') return 'claude-opus-5-5';
+  if (bucket === 'gemini-argon') return 'gemini-4-argon';
+  if (bucket === 'gemini-carbon') return 'gemini-4-carbon';
+  if (bucket === 'gemini-neon') return 'gemini-4-neon';
+  return HYBRID_SPILLOVER_MODEL;
+}
+
+/** Returns the active quota bucket for model given the account's live quota windows. */
+function effectiveBucketForModel(model, windows) {
+  const logical = quotaBucketForModel(model);
+  const win = windowForModel(model, windows);
+  if (!win?.id) return logical;
+  const id = String(win.id).toLowerCase();
+  if (id.startsWith('3p-') || id === 'five_hour' || id.startsWith('seven_day')) return '3p';
+  if (id.includes('carbon')) return 'gemini-carbon';
+  if (id.includes('argon')) return 'gemini-argon';
+  if (id.includes('neon')) return 'gemini-neon';
+  if (id.startsWith('gemini-')) return 'gemini';
+  return logical;
+}
+
+/** Keeps Hybrid sessions synced when live quota windows report exhaustion or a reset. */
 function syncHybridSessionsWithLimits() {
   if (getConfiguredProvider() !== 'hybrid' || !limits?.windows?.length) return;
   const now = Date.now();
   for (const s of sessions.values()) {
-    const targetModel = s.model ?? 'agy';
-    const win = windowForModel(targetModel, limits.windows);
-    if (!win) continue;
-    const exhausted = !win.disabled && !(win.resetsAt > 0 && win.resetsAt <= now) && (win.utilization ?? 0) >= 1;
-    if (exhausted && win.resetsAt > now) {
-      s.hybridSpilloverUntil = win.resetsAt + LIMIT_GRACE_MS;
-    } else if (!exhausted && s.hybridSpilloverUntil) {
-      s.hybridSpilloverUntil = null;
-      if (s.activeBilling === 'api') s.restartProcessForNextTurn();
+    let changed = false;
+    for (const [bucket, until] of Object.entries(s.bucketExhaustedUntil)) {
+      if (!(until > now)) {
+        delete s.bucketExhaustedUntil[bucket];
+        changed = true;
+        continue;
+      }
+      if (!isModelQuotaExhausted(probeModelForBucket(bucket, s.model), limits)) {
+        delete s.bucketExhaustedUntil[bucket];
+        changed = true;
+      }
+    }
+    for (const checkModel of [s.model ?? 'agy', HYBRID_SPILLOVER_MODEL]) {
+      const win = windowForModel(checkModel, limits.windows);
+      if (!win) continue;
+      const exhausted = !win.disabled && !(win.resetsAt > 0 && win.resetsAt <= now) && (win.utilization ?? 0) >= 1;
+      if (exhausted && win.resetsAt > now) {
+        const b = effectiveBucketForModel(checkModel, limits.windows);
+        const nextUntil = win.resetsAt + LIMIT_GRACE_MS;
+        if (s.bucketExhaustedUntil[b] !== nextUntil) {
+          s.bucketExhaustedUntil[b] = nextUntil;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      const desired = s.resolveSessionRouting();
+      const curModel = s.effectiveModel ?? s.model ?? null;
+      if ((s.activeBilling && s.activeBilling !== desired.billing) || curModel !== (desired.model ?? null)) {
+        s.restartProcessForNextTurn();
+      }
+      s.persistMeta();
     }
   }
 }
@@ -2823,19 +3747,21 @@ function parseAgyLimitsOutput(parsed) {
  * Fetches quota directly from Cloud Code PA (`retrieveUserQuotaSummary`) in ~400ms using AGY's
  * saved OAuth token, avoiding a 12-second `agy.bin -p /usage` subprocess spawn when possible.
  */
-async function fetchDirectAgyQuota() {
+async function fetchDirectAgyQuota(allowRenew = true) {
   if (process.env.CCM_LEGACY_PROTO === '1') return false;
   if (isGeminiApiActive()) return false;
   if (process.env.FAKE_AGY_USAGE === '1' && !process.env.CCM_QUOTA_URL) return false;
-  const tokenPath = path.join(agyDataDir, 'antigravity-oauth-token');
-  if (!fs.existsSync(tokenPath)) return false;
-  let accessToken = null;
-  try {
-    const data = JSON.parse(fs.readFileSync(tokenPath, 'utf8'));
-    accessToken = data?.token?.access_token;
-  } catch { return false; }
+  const rec = readGoogleOAuthTokenRecord();
+  let accessToken = rec?.accessToken ?? null;
   if (!accessToken || typeof accessToken !== 'string') return false;
   if (!process.env.CCM_QUOTA_URL && (accessToken === 'ya29.test' || accessToken.startsWith('ya29.fake'))) return false;
+  if (allowRenew && rec?.expired && rec?.hasRefreshToken && isAutoRenewEnabled() &&
+      (process.env.CCM_OAUTH_TOKEN_URL || rec.clientId || process.env.CCM_OAUTH_CLIENT_ID)) {
+    const r = await renewGoogleOAuth({ force: true, reason: 'quota_expired' });
+    if (r?.ok) {
+      accessToken = readGoogleOAuthTokenRecord()?.accessToken ?? accessToken;
+    }
+  }
   let project = 'default-cli-project';
   try {
     const p = fs.readFileSync(path.join(agyDataDir, 'cache', 'default_project_id.txt'), 'utf8').trim();
@@ -2853,7 +3779,19 @@ async function fetchDirectAgyQuota() {
       body: JSON.stringify({ project }),
       signal: AbortSignal.timeout(5_000),
     });
+    if (res.status === 401 && allowRenew && rec?.hasRefreshToken && isAutoRenewEnabled()) {
+      const r = await renewGoogleOAuth({ force: true, reason: 'quota_401' });
+      if (r?.ok) {
+        const refreshedToken = readGoogleOAuthTokenRecord()?.accessToken;
+        if (refreshedToken && refreshedToken !== accessToken) {
+          return await fetchDirectAgyQuota(false);
+        }
+        if (limits) return true;
+      }
+      return false;
+    }
     if (!res.ok) return false;
+    clearOAuthRenewalError(true);
     const json = await res.json();
     return parseAgyLimitsOutput(json);
   } catch {
@@ -2863,6 +3801,138 @@ async function fetchDirectAgyQuota() {
 
 let limitsRefreshPromise = null;
 let lastLimitsRefresh = 0;
+
+const modelsCacheFile = path.join(stateDir, 'models.json');
+const MODELS_REFRESH_TTL_MS = 5 * 60_000;
+let modelsCatalog = (() => {
+  try {
+    if (fs.existsSync(modelsCacheFile)) {
+      const parsed = JSON.parse(fs.readFileSync(modelsCacheFile, 'utf8'));
+      if (Array.isArray(parsed?.models) && parsed.models.length > 0) {
+        return {
+          models: parsed.models,
+          efforts: Array.isArray(parsed.efforts) ? parsed.efforts : [],
+          updatedAt: Number(parsed.updatedAt) || 0,
+          provider: parsed.provider ?? null,
+          source: parsed.source ?? 'cache',
+        };
+      }
+    }
+  } catch {}
+  return { models: [], efforts: [], updatedAt: 0, provider: null, source: null };
+})();
+let modelsRefreshInFlight = null;
+
+function saveModelsCatalogCache(cat) {
+  try {
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const tmp = `${modelsCacheFile}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify({
+      models: cat.models,
+      efforts: cat.efforts,
+      updatedAt: cat.updatedAt,
+      provider: cat.provider ?? null,
+      source: cat.source ?? 'cli',
+    }, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, modelsCacheFile);
+  } catch {}
+}
+
+async function fetchGeminiApiModelsFallback(apiKey) {
+  const baseUrl = (carbonGatewayUrl || 'https://generativelanguage.googleapis.com').replace(/\/$/, '');
+  const url = `${baseUrl}/v1beta/models?pageSize=1000`;
+  const headers = apiKey ? { 'x-goog-api-key': apiKey } : {};
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
+  if (!res.ok) return null;
+  const data = await res.json();
+  const list = Array.isArray(data?.models) ? data.models : [];
+  if (!list.length) return null;
+  return parseAcpModelsList(list.map((m) => ({
+    modelId: String(m?.name ?? '').replace(/^models\//, ''),
+    name: m?.displayName || String(m?.name ?? '').replace(/^models\//, ''),
+  })));
+}
+
+function refreshAgyModels(force = false) {
+  if (!force && modelsRefreshInFlight) return modelsRefreshInFlight;
+  const provider = getConfiguredProvider();
+  if (!force && modelsCatalog.models.length > 0 && modelsCatalog.provider === provider && (Date.now() - modelsCatalog.updatedAt < MODELS_REFRESH_TTL_MS)) {
+    return Promise.resolve(modelsCatalog);
+  }
+  const prior = modelsRefreshInFlight;
+  const task = (async () => {
+    if (prior) await prior.catch(() => {});
+    const useApi = isGeminiApiActive();
+    const geminiApiKey = useApi ? getGeminiApiKey() : null;
+    const noProxy = [process.env.NO_PROXY, '127.0.0.1', 'localhost', '::1'].filter(Boolean).join(',');
+    const env = {
+      ...process.env,
+      AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+      ...(process.env.CCM_AGY_DIR ? { ANTIGRAVITY_APP_DATA_DIR: agyDataDir } : {}),
+      ...(useApi && carbonGatewayUrl ? { AGY_LLM_GATEWAY_URL: carbonGatewayUrl, GOOGLE_GEMINI_BASE_URL: carbonGatewayUrl, NO_PROXY: noProxy, no_proxy: noProxy } : {}),
+    };
+    delete env.AGY_ADC_AUTH;
+    if (geminiApiKey) env.GEMINI_API_KEY = geminiApiKey;
+    else {
+      delete env.GEMINI_API_KEY;
+      delete env.GOOGLE_API_KEY;
+      delete env.AGY_LLM_GATEWAY_URL;
+      delete env.GOOGLE_GEMINI_BASE_URL;
+    }
+    applyProxyEnv(env, { requireLoopbackBypass: Boolean(useApi && carbonGatewayUrl) });
+
+    let discovered = null;
+    let source = 'cli';
+    await new Promise((resolve) => {
+      const proc = execFile(claudeBin, ['models'], { timeout: 25_000, maxBuffer: 1024 * 1024, env }, (err, stdout, stderr) => {
+        const combined = `${stdout || ''}\n${stderr || ''}`;
+        const parsed = parseAgyModelsOutput(combined);
+        if (parsed.models.length > 0) {
+          discovered = parsed;
+        }
+        resolve();
+      });
+      try { proc.stdin?.end(); } catch {}
+    });
+
+    if ((!discovered || discovered.models.length === 0) && useApi && geminiApiKey) {
+      try {
+        const apiParsed = await fetchGeminiApiModelsFallback(geminiApiKey);
+        if (apiParsed?.models?.length > 0) {
+          discovered = apiParsed;
+          source = 'gemini-api';
+        }
+      } catch {}
+    }
+
+    if (discovered && discovered.models.length > 0) {
+      const prevSig = JSON.stringify({ models: modelsCatalog.models, efforts: modelsCatalog.efforts });
+      const nextSig = JSON.stringify({ models: discovered.models, efforts: discovered.efforts });
+      modelsCatalog = {
+        models: discovered.models,
+        efforts: discovered.efforts,
+        updatedAt: Date.now(),
+        provider,
+        source,
+      };
+      saveModelsCatalogCache(modelsCatalog);
+      if (prevSig !== nextSig) {
+        broadcast({
+          ev: 'models',
+          models: modelsCatalog.models,
+          efforts: modelsCatalog.efforts,
+          updatedAt: modelsCatalog.updatedAt,
+        });
+      }
+    }
+    return modelsCatalog;
+  })().finally(() => {
+    if (modelsRefreshInFlight === task) modelsRefreshInFlight = null;
+  });
+  modelsRefreshInFlight = task;
+  return task;
+}
+
 function refreshAgyLimits(force = false) {
   if (process.env.CCM_LEGACY_PROTO === '1') return Promise.resolve(limits);
   if (limitsRefreshPromise) return limitsRefreshPromise;
@@ -2871,6 +3941,7 @@ function refreshAgyLimits(force = false) {
   limitsRefreshPromise = (async () => {
     try {
       if (await fetchDirectAgyQuota()) return limits;
+      const beforeOAuth = readGoogleOAuthTokenRecord();
       const geminiApiKey = isGeminiApiActive() ? getGeminiApiKey() : null;
       const env = {
         ...process.env,
@@ -2884,6 +3955,7 @@ function refreshAgyLimits(force = false) {
         delete env.AGY_LLM_GATEWAY_URL;
         delete env.GOOGLE_GEMINI_BASE_URL;
       }
+      applyProxyEnv(env);
       await new Promise((resolve) => {
         execFile(claudeBin, ['-p', '/usage', '--output-format', 'json'], {
           timeout: 15_000,
@@ -2895,6 +3967,19 @@ function refreshAgyLimits(force = false) {
           resolve();
         });
       });
+      const afterOAuth = readGoogleOAuthTokenRecord();
+      if (afterOAuth?.accessToken && (
+        afterOAuth.accessToken !== beforeOAuth?.accessToken ||
+        (afterOAuth.expiryMs && afterOAuth.expiryMs > (beforeOAuth?.expiryMs ?? 0) + 60_000)
+      )) {
+        oauthRenewalState.lastRenewedAt = Date.now();
+        oauthRenewalState.failCount = 0;
+        oauthRenewalState.backoffUntil = 0;
+        oauthRenewalState.needsRelogin = false;
+        oauthRenewalState.lastError = null;
+        scheduleOAuthRenewal();
+        broadcastAuthStatus().catch(() => {});
+      }
     } finally {
       limitsRefreshPromise = null;
     }
@@ -3061,6 +4146,15 @@ function todayApiCostUsd() {
 
 function describeInput(input) {
   if (!input || typeof input !== 'object') return '';
+  if (Array.isArray(input.steps) || Array.isArray(input.todos)) {
+    const parsed = normalizeSteps(Array.isArray(input.steps) ? 'update_steps' : 'TodoWrite', input);
+    const label = parsed ? formatStepsActivity(parsed) : '';
+    if (label) return label.slice(0, 160);
+  }
+  if (typeof input.action === 'string') {
+    const target = input.name ?? input.title ?? input.channel ?? '';
+    return [input.action, target].filter(Boolean).join(' ').slice(0, 160);
+  }
   const v = input.CommandLine ?? input.command
     ?? input.Path ?? input.TargetFile ?? input.AbsolutePath ?? input.file_path
     ?? input.DirectoryPath ?? input.SearchPath ?? input.SearchDirectory ?? input.path
@@ -3068,11 +4162,67 @@ function describeInput(input) {
     ?? input.Url ?? input.url
     ?? input.query
     ?? input.toolSummary ?? input.toolAction ?? input.description
-    ?? input.Role ?? input.Prompt ?? input.Recipient ?? input.Action ?? input.action;
+    ?? input.Role ?? input.Prompt ?? input.Recipient ?? input.text ?? input.Action ?? input.action;
   return typeof v === 'string' ? v.slice(0, 160) : '';
 }
 
-function loadSessions() {
+async function syncFromV2DaemonDb() {
+  const dbPath = path.join(stateDir, 'daemon.db');
+  if (!fs.existsSync(dbPath)) return;
+  let db = null;
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    db = new DatabaseSync(dbPath);
+    const rows = db.prepare('SELECT * FROM sessions WHERE archived = 0').all();
+    for (const row of rows) {
+      const metaFile = path.join(sessionsDir, `${row.id}.json`);
+      const logFile = path.join(sessionsDir, `${row.id}.jsonl`);
+      let existingMeta = null;
+      try { existingMeta = JSON.parse(fs.readFileSync(metaFile, 'utf8')); } catch {}
+      let existingLines = 0;
+      try {
+        existingLines = fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).length;
+      } catch {}
+      const evRows = db.prepare('SELECT payload_json FROM events WHERE session_id = ? ORDER BY seq ASC').all(row.id);
+      if (!existingMeta || (row.updated_at ?? 0) >= (existingMeta.updatedAt ?? 0) || evRows.length > existingLines) {
+        const merged = {
+          ...(existingMeta ?? {}),
+          id: row.id,
+          cliSessionId: row.cli_session_id || existingMeta?.cliSessionId || null,
+          cwd: row.cwd || existingMeta?.cwd,
+          title: row.title || existingMeta?.title || 'Task',
+          model: row.model ?? existingMeta?.model ?? null,
+          effectiveModel: row.effective_model ?? row.model ?? existingMeta?.effectiveModel ?? null,
+          billing: row.billing || existingMeta?.billing || 'sub',
+          effort: row.effort ?? existingMeta?.effort ?? null,
+          mode: row.mode || existingMeta?.mode || 'bypassPermissions',
+          status: ['stopped', 'error', 'limited'].includes(row.status) ? row.status : 'idle',
+          createdAt: row.created_at || existingMeta?.createdAt || Date.now(),
+          updatedAt: Math.max(row.updated_at || 0, existingMeta?.updatedAt || 0),
+          lastActivity: row.status === 'working' ? 'Waiting for you' : (row.last_activity || existingMeta?.lastActivity || 'Waiting for you'),
+          costUsd: Number(row.cost_usd ?? existingMeta?.costUsd ?? 0),
+          inputTokens: Number(row.input_tokens ?? existingMeta?.inputTokens ?? 0),
+          outputTokens: Number(row.output_tokens ?? existingMeta?.outputTokens ?? 0),
+          thinkingTokens: Number(row.thinking_tokens ?? existingMeta?.thinkingTokens ?? 0),
+          cacheReadTokens: Number(row.cache_read_tokens ?? existingMeta?.cacheReadTokens ?? 0),
+          requests: Number(row.requests ?? existingMeta?.requests ?? 0),
+          started: Boolean(row.started || existingMeta?.started || row.cli_session_id),
+          autoContinue: Boolean(row.auto_continue ?? existingMeta?.autoContinue),
+          swarmMode: Boolean(row.swarm_mode ?? existingMeta?.swarmMode),
+        };
+        fs.writeFileSync(metaFile, JSON.stringify(merged));
+        if (evRows.length > existingLines) {
+          fs.writeFileSync(logFile, evRows.map((r) => `${r.payload_json}\n`).join(''));
+        }
+      }
+    }
+  } catch {} finally {
+    try { db?.close(); } catch {}
+  }
+}
+
+async function loadSessions() {
+  await syncFromV2DaemonDb();
   for (const f of fs.readdirSync(sessionsDir)) {
     if (!f.endsWith('.json')) continue;
     try {
@@ -3090,7 +4240,15 @@ function loadSessions() {
       s.cliSize = meta.cliSize;
       s.activeBilling = meta.billing ?? null;
       s.effectiveModel = meta.effectiveModel ?? s.model;
-      s.hybridSpilloverUntil = meta.hybridSpilloverUntil ?? null;
+      s.bucketExhaustedUntil = meta.bucketExhaustedUntil && typeof meta.bucketExhaustedUntil === 'object'
+        ? { ...meta.bucketExhaustedUntil }
+        : {};
+      if (meta.hybridSpilloverUntil > Date.now()) {
+        const legacyBucket = meta.hybridSpilloverBucket || quotaBucketForModel(s.model ?? 'agy');
+        if (!(!meta.hybridSpilloverBucket && limits?.windows?.length && !isModelQuotaExhausted(s.model ?? 'agy', limits))) {
+          s.bucketExhaustedUntil[legacyBucket] = Math.max(s.bucketExhaustedUntil[legacyBucket] ?? 0, meta.hybridSpilloverUntil);
+        }
+      }
       try {
         const allLines = fs.readFileSync(s.logFile, 'utf8').split('\n').filter(Boolean);
         const parsedAll = allLines.map((l) => slimEvent(JSON.parse(l), s.id));
@@ -3110,9 +4268,12 @@ function loadSessions() {
         }
         const slim = parsedAll.map((e) => JSON.stringify(e) + '\n').join('');
         if (slim.length < allLines.reduce((n, l) => n + l.length + 1, 0)) fs.writeFileSync(s.logFile, slim);
-        s.events = parsedAll
-          .filter((e) => !(e.type === 'assistant' && Array.isArray(e.message?.content) && e.message.content.length === 0))
-          .slice(-MAX_EVENTS);
+        const nonEmpty = parsedAll
+          .filter((e) => !(e.type === 'assistant' && Array.isArray(e.message?.content) && e.message.content.length === 0));
+        s.events = nonEmpty.slice(-MAX_EVENTS);
+        const baseSeq = nonEmpty.length - s.events.length + 1;
+        s.seqEvents = s.events.map((ev, idx) => ({ seq: baseSeq + idx, msg: ev }));
+        s.lastSeq = nonEmpty.length;
         if (s.status === 'error' && s.events.length >= 2) {
           const lastEv = s.events.at(-1);
           const prevEv = s.events.at(-2);
@@ -3125,6 +4286,8 @@ function loadSessions() {
           }
         }
       } catch {}
+      const derivedSteps = extractLatestStepsFromEvents(s.events);
+      s.steps = derivedSteps.length ? derivedSteps : (Array.isArray(meta.steps) ? meta.steps : []);
       sessions.set(s.id, s);
       // agy still running under a keeper from before the restart (or finished meanwhile):
       // restore what was in flight and carry on reading its output.
@@ -3140,13 +4303,17 @@ function loadSessions() {
             subtype: 'note',
             message: 'Previous message did not reach AGY because the prior session process failed to restart — send again to continue.',
           }, s.id);
+          const noteSeq = ++s.lastSeq;
           s.events.push(note);
+          s.seqEvents.push({ seq: noteSeq, msg: note });
+          if (s.events.length > MAX_EVENTS) s.events.splice(0, s.events.length - MAX_EVENTS);
+          if (s.seqEvents.length > MAX_EVENTS) s.seqEvents.splice(0, s.seqEvents.length - MAX_EVENTS);
           try { fs.appendFileSync(s.logFile, JSON.stringify(note) + '\n'); } catch {}
         }
         s.status = restoredStatus;
         s.pending = new Map((meta.pendingRequests ?? []).map((r) => [r.request_id, r]));
         s.background = meta.backgroundTasks ?? [];
-        const desired = restoredStatus === 'idle' && !s.hybridSpilloverUntil ? s.resolveSessionRouting() : null;
+        const desired = restoredStatus === 'idle' && !s.hasActiveBucketCooldown() ? s.resolveSessionRouting() : null;
         if (desired && s.activeBilling && s.activeBilling !== desired.billing) {
           s.activeBilling = desired.billing;
           s.effectiveModel = desired.model;
@@ -3156,7 +4323,7 @@ function loadSessions() {
           s.attach();
           s.scheduleIdleExit();
         }
-      } else if (s.status === 'idle' && !s.hybridSpilloverUntil) {
+      } else if (s.status === 'idle' && !s.hasActiveBucketCooldown()) {
         const desired = s.resolveSessionRouting();
         if (s.activeBilling && s.activeBilling !== desired.billing) {
           s.activeBilling = desired.billing;
@@ -3174,6 +4341,20 @@ function loadSessions() {
     const dir = path.join(keepersDir, id);
     try { signalKeeperTree(JSON.parse(fs.readFileSync(path.join(dir, 'keeper.json'), 'utf8')), 'SIGTERM'); } catch {}
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+  syncHybridSessionsWithLimits();
+  for (const s of sessions.values()) {
+    if (s.link || ['working', 'needs_approval'].includes(s.status)) continue;
+    const desired = s.resolveSessionRouting();
+    const billingChanged = Boolean(s.activeBilling && desired.billing !== s.activeBilling);
+    const modelChanged = (s.effectiveModel ?? s.model ?? null) !== (desired.model ?? null);
+    if (billingChanged || modelChanged) {
+      if (s.activeBilling || desired.model !== s.model) s.activeBilling = desired.billing;
+      s.effectiveModel = desired.model ?? s.model;
+      s.subFallbackNotified = desired.reason === 'hybrid_sub_fallback';
+      s.spilloverNotified = desired.billing === 'api';
+      s.persistMeta();
+    }
   }
 }
 
@@ -3286,6 +4467,7 @@ function keeperHasNoActiveTurn(keeperDir, convId) {
         }
       }
     }
+    if (readSwarmState(convId)?.summary?.active) return false;
     return true;
   } catch {
     return false;
@@ -3571,6 +4753,7 @@ class Terminal {
       }
       this.urlCheck = setInterval(() => this.checkLink(), 100);
     }
+    applyProxyEnv(env, { requireLoopbackBypass: Boolean(geminiApiKey && carbonGatewayUrl) });
     this.proc = spawn('python3', [ptyPy, String(cols), String(rows), ...command()], {
       cwd: os.homedir(), env, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
     });
@@ -3625,10 +4808,12 @@ class Terminal {
       return false;
     }
     this.loginCompleted = true;
+    clearOAuthRenewalError(false, Date.now());
     for (const sess of sessions.values()) {
       sess.hydrogenSubUnsupported = false;
+      sess.authRetryCount = 0;
       sess.restartProcessForNextTurn();
-      if (sess.status === 'idle' && !sess.spilloverNotified && !sess.hybridSpilloverUntil) {
+      if (sess.status === 'idle' && !sess.spilloverNotified && !sess.hasActiveBucketCooldown()) {
         const desired = sess.resolveSessionRouting();
         sess.activeBilling = desired.billing;
         sess.effectiveModel = desired.model;
@@ -3636,7 +4821,9 @@ class Terminal {
         broadcast({ ev: 'session', session: sess.summary() });
       }
     }
+    broadcastAuthStatus().catch(() => {});
     refreshAgyLimits(true).catch(() => {});
+    refreshAgyModels(true).catch(() => {});
     if (!closing) this.close();
     return true;
   }
@@ -3795,13 +4982,116 @@ function maskGeminiKey(key) {
   return key.length > 8 ? `${key.slice(0, 4)}...${key.slice(-4)}` : 'Key configured';
 }
 
-function readGoogleOAuthInfo() {
+const oauthRenewalState = {
+  timer: null,
+  promise: null,
+  lastRenewedAt: 0,
+  lastAttemptAt: 0,
+  failCount: 0,
+  backoffUntil: 0,
+  needsRelogin: false,
+  lastError: null,
+  failedAt: 0,
+  failedAccessToken: null,
+  failedExpiryMs: 0,
+};
+
+/** Whether background & on-error Google OAuth login auto-renewal is enabled (default true). */
+function isAutoRenewEnabled() {
+  if (process.env.CCM_AUTO_RENEW === '0') return false;
+  const f = path.join(stateDir, 'auto-renew');
+  if (fs.existsSync(f)) {
+    try {
+      const v = fs.readFileSync(f, 'utf8').trim().toLowerCase();
+      if (v === '0' || v === 'false' || v === 'off') return false;
+      if (v === '1' || v === 'true' || v === 'on') return true;
+    } catch {}
+  }
+  return true;
+}
+
+/** Persists whether Google OAuth auto-renewal is enabled and updates the renewal timer. */
+function setAutoRenewEnabled(on) {
+  const f = path.join(stateDir, 'auto-renew');
+  try {
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(f, (on ? '1' : '0') + '\n', { mode: 0o600 });
+  } catch {}
+  if (on) {
+    scheduleOAuthRenewal();
+  } else if (oauthRenewalState.timer) {
+    clearTimeout(oauthRenewalState.timer);
+    oauthRenewalState.timer = null;
+  }
+}
+
+function isAuthFailureText(text) {
+  return /\bUNAUTHENTICATED\b|\bHTTP\s*401\b|\bcode\s*401\b|invalid authentication credentials|authentication required|authentication failed(?:\s+or\s+timed\s+out)?|You are not logged into Antigravity|\binvalid_grant\b|token has been expired or revoked|oauth2:\s*(?:token expired|cannot fetch token)|Eligibility check failed:.*(?:oauth2|userinfo|401|unauthenticated|unexpected EOF|EOF)/i.test(String(text ?? ''));
+}
+
+function isPermanentOAuthFailureText(text) {
+  return /\binvalid_grant\b|token has been expired or revoked|invalid_client|unauthorized_client|No Google OAuth refresh token|missing refresh token/i.test(String(text ?? ''));
+}
+
+/** Clears stale OAuth renewal errors / needsRelogin flags once valid auth is confirmed. */
+function clearOAuthRenewalError(shouldBroadcast = false, renewedAt = 0) {
+  const hadIssue = Boolean(oauthRenewalState.needsRelogin || oauthRenewalState.lastError || oauthRenewalState.failCount > 0);
+  if (renewedAt > 0 && renewedAt > oauthRenewalState.lastRenewedAt) {
+    oauthRenewalState.lastRenewedAt = Math.round(renewedAt);
+  }
+  oauthRenewalState.failCount = 0;
+  oauthRenewalState.backoffUntil = 0;
+  oauthRenewalState.needsRelogin = false;
+  oauthRenewalState.lastError = null;
+  oauthRenewalState.failedAt = 0;
+  oauthRenewalState.failedAccessToken = null;
+  oauthRenewalState.failedExpiryMs = 0;
+  scheduleOAuthRenewal();
+  if (hadIssue && shouldBroadcast) {
+    broadcastAuthStatus().catch(() => {});
+  }
+}
+
+/** Clears needsRelogin/lastError automatically if antigravity-oauth-token on disk was refreshed externally. */
+function syncOAuthStateWithDisk(rec) {
+  if (!rec?.loggedIn) return;
+  if (!oauthRenewalState.needsRelogin && !oauthRenewalState.lastError) return;
+  const now = Date.now();
+  const diskTokenChanged = Boolean(rec.accessToken && oauthRenewalState.failedAccessToken && rec.accessToken !== oauthRenewalState.failedAccessToken);
+  const diskExpiryExtended = Boolean(rec.expiryMs && rec.expiryMs > now && (!oauthRenewalState.failedExpiryMs || rec.expiryMs > oauthRenewalState.failedExpiryMs));
+  const diskUpdatedAfterFail = Boolean(rec.mtimeMs && oauthRenewalState.failedAt && rec.mtimeMs > oauthRenewalState.failedAt + 500 && (!rec.expiryMs || rec.expiryMs > now));
+  if (diskTokenChanged || diskExpiryExtended || diskUpdatedAfterFail) {
+    clearOAuthRenewalError(false, rec.mtimeMs || now);
+  }
+}
+
+/** Reads raw OAuth token record from agyDataDir; internal only (contains secret tokens). */
+function readGoogleOAuthTokenRecord() {
   const tokenPath = path.join(agyDataDir, 'antigravity-oauth-token');
   if (!fs.existsSync(tokenPath) || process.env.CCM_LEGACY_PROTO === '1') return null;
   try {
-    const data = JSON.parse(fs.readFileSync(tokenPath, 'utf8'));
-    const tok = data?.token && typeof data.token === 'object' ? data.token : data;
-    const loggedIn = Boolean(tok?.access_token || tok?.refresh_token);
+    const stat = fs.statSync(tokenPath);
+    const raw = fs.readFileSync(tokenPath, 'utf8');
+    const data = JSON.parse(raw);
+    const isNested = Boolean(data?.token && typeof data.token === 'object');
+    const tok = isNested ? data.token : data;
+    const accessToken = typeof tok?.access_token === 'string' && tok.access_token ? tok.access_token : null;
+    const refreshToken = typeof tok?.refresh_token === 'string' && tok.refresh_token ? tok.refresh_token : null;
+    const loggedIn = Boolean(accessToken || refreshToken);
+    const rawExpiry = tok?.expiry ?? tok?.expiry_date ?? data?.expiry ?? data?.expiry_date ?? null;
+    let expiryMs = null;
+    if (typeof rawExpiry === 'number' && Number.isFinite(rawExpiry) && rawExpiry > 0) {
+      expiryMs = rawExpiry > 1e12 ? rawExpiry : rawExpiry * 1000;
+    } else if (typeof rawExpiry === 'string' && rawExpiry.trim()) {
+      const parsed = Date.parse(rawExpiry.trim());
+      if (Number.isFinite(parsed) && parsed > 0) expiryMs = parsed;
+    }
+    const clientId = (typeof tok?.client_id === 'string' && tok.client_id.trim())
+      || (typeof data?.client_id === 'string' && data.client_id.trim())
+      || null;
+    const clientSecret = (typeof tok?.client_secret === 'string' && tok.client_secret.trim())
+      || (typeof data?.client_secret === 'string' && data.client_secret.trim())
+      || null;
     let email = typeof data?.id_token_email === 'string' && data.id_token_email.trim()
       ? data.id_token_email.trim()
       : (typeof data?.email === 'string' && data.email.trim() ? data.email.trim() : null);
@@ -3815,15 +5105,291 @@ function readGoogleOAuthInfo() {
         orgName = claims.hd ?? claims.name ?? null;
       }
     }
-    return { loggedIn, authMethod: data?.auth_method || 'google-oauth', email, orgName };
+    const now = Date.now();
+    return {
+      raw,
+      mtimeMs: stat.mtimeMs,
+      data,
+      tok,
+      isNested,
+      accessToken,
+      refreshToken,
+      hasRefreshToken: Boolean(refreshToken),
+      loggedIn,
+      expiryMs,
+      expiresAt: expiryMs ?? 0,
+      expired: Boolean(expiryMs && expiryMs <= now),
+      expiringSoon: Boolean(expiryMs && expiryMs - now <= OAUTH_RENEW_LEAD_MS),
+      clientId,
+      clientSecret,
+      authMethod: data?.auth_method || 'google-oauth',
+      email,
+      orgName,
+    };
   } catch {
     return null;
   }
 }
 
+/** Public-safe metadata for the stored Google OAuth login (never exposes access or refresh tokens). */
+function readGoogleOAuthInfo() {
+  const rec = readGoogleOAuthTokenRecord();
+  if (!rec) return null;
+  syncOAuthStateWithDisk(rec);
+  return {
+    loggedIn: rec.loggedIn,
+    hasRefreshToken: rec.hasRefreshToken,
+    authMethod: rec.authMethod,
+    email: rec.email,
+    orgName: rec.orgName,
+    expiryMs: rec.expiryMs,
+    expiresAt: rec.expiresAt,
+    expired: rec.expired,
+    expiringSoon: rec.expiringSoon,
+  };
+}
+
 /** True when a valid Google OAuth token file is present for AGY subscription turns. */
 function hasGoogleOAuthToken() {
   return Boolean(readGoogleOAuthInfo()?.loggedIn);
+}
+
+function writeOAuthTokenAtomic(tokenPath, obj) {
+  const tmpPath = `${tokenPath}.tmp-${process.pid}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(obj, null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(tmpPath, tokenPath);
+}
+
+async function broadcastAuthStatus() {
+  if (!clients.size) return;
+  const auth = await authStatus();
+  broadcast({ ev: 'auth', auth });
+}
+
+function onOAuthRenewSucceeded() {
+  clearOAuthRenewalError(false, Date.now());
+  for (const sess of sessions.values()) {
+    sess.hydrogenSubUnsupported = false;
+    if (sess.link && sess.activeBilling !== 'api') {
+      sess.restartProcessForNextTurn();
+    }
+  }
+}
+
+/**
+ * Renews the stored Google OAuth token using either an explicit OAuth token endpoint (when
+ * client_id / CCM_OAUTH_TOKEN_URL is configured) or AGY CLI's silent keyring refresh.
+ */
+function renewGoogleOAuth({ force = false, reason = 'scheduled' } = {}) {
+  if (process.env.CCM_LEGACY_PROTO === '1') {
+    return Promise.resolve({ ok: false, error: 'Legacy protocol mode' });
+  }
+  if (oauthRenewalState.promise) return oauthRenewalState.promise;
+
+  const p = (async () => {
+    const rec = readGoogleOAuthTokenRecord();
+    if (!rec || !rec.hasRefreshToken) {
+      if (force) {
+        oauthRenewalState.needsRelogin = true;
+        oauthRenewalState.lastError = 'No Google OAuth refresh token found.';
+        await broadcastAuthStatus();
+      }
+      return { ok: false, needsRelogin: oauthRenewalState.needsRelogin, error: oauthRenewalState.lastError || 'Not signed in with Google' };
+    }
+    const now = Date.now();
+    if (!force) {
+      if (!isAutoRenewEnabled() || isGeminiApiActive() || oauthRenewalState.needsRelogin || now < oauthRenewalState.backoffUntil) {
+        return { ok: false, skipped: true };
+      }
+      if (!rec.expiryMs || rec.expiryMs - now > OAUTH_RENEW_LEAD_MS) {
+        return { ok: true, skipped: true };
+      }
+    }
+
+    oauthRenewalState.lastAttemptAt = now;
+    const tokenPath = path.join(agyDataDir, 'antigravity-oauth-token');
+    const directUrl = process.env.CCM_OAUTH_TOKEN_URL || '';
+    const clientId = rec.clientId || process.env.CCM_OAUTH_CLIENT_ID || '';
+    const clientSecret = rec.clientSecret || process.env.CCM_OAUTH_CLIENT_SECRET || '';
+
+    // Fast path: direct OAuth refresh_token exchange when client_id or test endpoint is provided.
+    if (directUrl || clientId) {
+      try {
+        const body = new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: rec.refreshToken,
+          ...(clientId ? { client_id: clientId } : {}),
+          ...(clientSecret ? { client_secret: clientSecret } : {}),
+        });
+        const res = await fetch(directUrl || 'https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: body.toString(),
+          signal: AbortSignal.timeout(10_000),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (res.ok && typeof json.access_token === 'string' && json.access_token) {
+          const cloned = JSON.parse(rec.raw);
+          const targetTok = cloned?.token && typeof cloned.token === 'object' ? cloned.token : cloned;
+          const expiresIn = Math.max(60, Number(json.expires_in) || 3599);
+          targetTok.access_token = json.access_token;
+          targetTok.token_type = json.token_type || targetTok.token_type || 'Bearer';
+          targetTok.expires_in = expiresIn;
+          targetTok.expiry = new Date(Date.now() + expiresIn * 1000).toISOString();
+          if (typeof json.refresh_token === 'string' && json.refresh_token) targetTok.refresh_token = json.refresh_token;
+          if (typeof json.id_token === 'string' && json.id_token) cloned.id_token = json.id_token;
+          writeOAuthTokenAtomic(tokenPath, cloned);
+          onOAuthRenewSucceeded();
+          const auth = await authStatus();
+          broadcast({ ev: 'auth', auth });
+          return { ok: true, auth, reason };
+        }
+        const errCode = String(json.error || '');
+        const errDesc = String(json.error_description || json.error || `HTTP ${res.status}`);
+        const permanent = errCode === 'invalid_grant' || res.status === 400 || res.status === 401;
+        oauthRenewalState.failCount += 1;
+        oauthRenewalState.backoffUntil = Date.now() + Math.min(5 * 60_000, 15_000 * (2 ** (oauthRenewalState.failCount - 1)));
+        oauthRenewalState.needsRelogin = permanent;
+        oauthRenewalState.lastError = errDesc.slice(0, 200);
+        oauthRenewalState.failedAt = Date.now();
+        oauthRenewalState.failedAccessToken = rec.accessToken;
+        oauthRenewalState.failedExpiryMs = rec.expiryMs ?? 0;
+        await broadcastAuthStatus();
+        return { ok: false, needsRelogin: permanent, error: oauthRenewalState.lastError };
+      } catch (e) {
+        oauthRenewalState.failCount += 1;
+        oauthRenewalState.backoffUntil = Date.now() + Math.min(5 * 60_000, 15_000 * (2 ** (oauthRenewalState.failCount - 1)));
+        oauthRenewalState.lastError = String(e?.message || e || 'OAuth refresh failed').slice(0, 200);
+        oauthRenewalState.failedAt = Date.now();
+        oauthRenewalState.failedAccessToken = rec.accessToken;
+        oauthRenewalState.failedExpiryMs = rec.expiryMs ?? 0;
+        await broadcastAuthStatus();
+        return { ok: false, needsRelogin: false, error: oauthRenewalState.lastError };
+      }
+    }
+
+    // Standard path: use AGY CLI's own OAuth client by triggering silent keyring refresh.
+    const oldAccessToken = rec.accessToken;
+    const oldExpiryMs = rec.expiryMs;
+    const rawBackup = rec.raw;
+    const shouldBackdate = Boolean(force || (oldExpiryMs && oldExpiryMs - Date.now() > 15_000));
+    if (shouldBackdate) {
+      try {
+        const backdatedObj = JSON.parse(rawBackup);
+        const targetTok = backdatedObj?.token && typeof backdatedObj.token === 'object' ? backdatedObj.token : backdatedObj;
+        targetTok.expiry = '1970-01-01T00:00:00Z';
+        writeOAuthTokenAtomic(tokenPath, backdatedObj);
+      } catch {}
+    }
+
+    const env = {
+      ...process.env,
+      AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+      ...(process.env.CCM_AGY_DIR ? { ANTIGRAVITY_APP_DATA_DIR: agyDataDir } : {}),
+    };
+    delete env.AGY_ADC_AUTH;
+    delete env.GEMINI_API_KEY;
+    delete env.AGY_LLM_GATEWAY_URL;
+    delete env.GOOGLE_GEMINI_BASE_URL;
+    applyProxyEnv(env);
+
+    const renewLogFile = path.join(stateDir, `oauth-renew-${process.pid}-${Date.now()}.log`);
+    const cliRes = await new Promise((resolve) => {
+      execFile(claudeBin, ['-p', '/usage', '--output-format', 'json', '--log-file', renewLogFile], { timeout: 25_000, env }, (err, stdout, stderr) => {
+        resolve({ err, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+      });
+    });
+    let cliLogText = '';
+    try { cliLogText = fs.readFileSync(renewLogFile, 'utf8'); } catch {}
+    try { fs.rmSync(renewLogFile, { force: true }); } catch {}
+
+    if (!cliRes.err && cliRes.stdout) {
+      try { parseAgyLimitsOutput(JSON.parse(cliRes.stdout)); } catch {}
+    }
+
+    const after = readGoogleOAuthTokenRecord();
+    const refreshed = Boolean(
+      after?.accessToken && (
+        after.accessToken !== oldAccessToken ||
+        (after.expiryMs && after.expiryMs > Math.max(Date.now() + 60_000, (oldExpiryMs ?? 0) + 60_000))
+      ),
+    );
+    if (refreshed) {
+      onOAuthRenewSucceeded();
+      const auth = await authStatus();
+      broadcast({ ev: 'auth', auth });
+      return { ok: true, auth, reason };
+    }
+
+    // Restore original token file if AGY did not write a fresh expiry (never leave 1970-01-01 on disk).
+    if (shouldBackdate && (!after?.expiryMs || after.expiryMs <= 60_000)) {
+      try {
+        const tmpPath = `${tokenPath}.tmp-${process.pid}`;
+        fs.writeFileSync(tmpPath, rawBackup.endsWith('\n') ? rawBackup : rawBackup + '\n', { mode: 0o600 });
+        fs.renameSync(tmpPath, tokenPath);
+      } catch {}
+    }
+
+    const combined = `${cliRes.err?.message ?? ''}\n${cliRes.stderr}\n${cliRes.stdout}\n${cliLogText}`;
+    const networkErr = /token (?:refresh|validation) failed due to network error|proxyconnect|connection refused|unexpected eof|\beof\b|econnreset|econnrefused|enotfound|etimedout|tls handshake timeout|client conn could not be established|deadline exceeded|header timeout|network is unreachable|no such host|dial tcp/i.test(combined);
+    const permanent = isPermanentOAuthFailureText(combined) && !networkErr;
+    oauthRenewalState.failCount += 1;
+    oauthRenewalState.backoffUntil = Date.now() + Math.min(5 * 60_000, 15_000 * (2 ** (oauthRenewalState.failCount - 1)));
+    oauthRenewalState.needsRelogin = Boolean(permanent);
+    const logErrLine = cliLogText.split('\n').find((l) => /token refresh failed|token validation failed|invalid_grant/i.test(l));
+    const stdErrDetailLine = cliRes.stderr.split('\n').find((l) => /invalid_grant|token.*(?:expired|revoked)|unauthorized_client|invalid_client/i.test(l));
+    const firstErrLine = (logErrLine?.replace(/^.*?\]\s*/, '').trim() || stdErrDetailLine?.trim() || cliRes.stderr.trim() || cliRes.err?.message || 'OAuth token renewal failed').split('\n')[0];
+    oauthRenewalState.lastError = firstErrLine.slice(0, 200);
+    oauthRenewalState.failedAt = Date.now();
+    oauthRenewalState.failedAccessToken = oldAccessToken;
+    oauthRenewalState.failedExpiryMs = oldExpiryMs ?? 0;
+    await broadcastAuthStatus();
+    return { ok: false, needsRelogin: oauthRenewalState.needsRelogin, error: oauthRenewalState.lastError };
+  })().finally(() => {
+    oauthRenewalState.promise = null;
+    scheduleOAuthRenewal();
+  });
+
+  oauthRenewalState.promise = p;
+  return p;
+}
+
+/** Schedules the next proactive Google OAuth renewal before token expiry. */
+function scheduleOAuthRenewal() {
+  if (oauthRenewalState.timer) {
+    clearTimeout(oauthRenewalState.timer);
+    oauthRenewalState.timer = null;
+  }
+  if (process.env.CCM_LEGACY_PROTO === '1' || !isAutoRenewEnabled() || isGeminiApiActive() || oauthRenewalState.needsRelogin) {
+    return;
+  }
+  const info = readGoogleOAuthInfo();
+  if (!info?.hasRefreshToken || !info?.expiryMs) return;
+  const now = Date.now();
+  const targetAt = Math.max(now + 500, info.expiryMs - OAUTH_RENEW_LEAD_MS, oauthRenewalState.backoffUntil || 0);
+  const delayMs = Math.min(Math.max(500, targetAt - now), 0x7fffffff);
+  oauthRenewalState.timer = setTimeout(() => {
+    checkAndRenewOAuth(false).catch(() => {});
+  }, delayMs);
+  oauthRenewalState.timer.unref?.();
+}
+
+/** Checks token expiry against wall clock (after sleep/tick or interval) and renews if needed. */
+async function checkAndRenewOAuth(force = false) {
+  if (process.env.CCM_LEGACY_PROTO === '1') return { ok: false, skipped: true };
+  if (!force) {
+    if (!isAutoRenewEnabled() || isGeminiApiActive() || oauthRenewalState.needsRelogin) return { ok: false, skipped: true };
+    const info = readGoogleOAuthInfo();
+    if (!info?.hasRefreshToken || !info?.expiryMs || !info.expiringSoon) {
+      scheduleOAuthRenewal();
+      return { ok: true, skipped: true };
+    }
+    if (Date.now() < oauthRenewalState.backoffUntil) {
+      scheduleOAuthRenewal();
+      return { ok: false, skipped: true };
+    }
+  }
+  return renewGoogleOAuth({ force, reason: force ? 'manual' : 'scheduled' });
 }
 
 /** Returns the configured AGY billing provider: 'google' | 'hybrid' | 'gemini'. */
@@ -3906,6 +5472,403 @@ function setAgyModelProvider(provider) {
   isolateAgyApiKeyFiles();
 }
 
+const DEFAULT_NO_PROXY = '127.0.0.1,localhost,::1';
+
+function mergeNoProxy(...values) {
+  const seen = new Set();
+  const out = [];
+  for (const val of values) {
+    for (const part of String(val ?? '').split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out.join(',');
+}
+
+function normalizeProxyUrl(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let u;
+  try {
+    u = new URL(candidate);
+  } catch {
+    throw new Error('Invalid proxy URL (example: http://127.0.0.1:10808).');
+  }
+  if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol) || !u.hostname) {
+    throw new Error('Proxy URL must use http://, https://, socks5://, or socks5h://.');
+  }
+  if (u.pathname === '/' && !u.search && !u.hash) return u.toString().replace(/\/$/, '');
+  return u.toString();
+}
+
+function getProxyConfig() {
+  const file = path.join(stateDir, 'proxy.json');
+  let mode = 'auto';
+  let url = '';
+  let noProxy = '';
+  if (fs.existsSync(file)) {
+    try {
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (data?.mode === 'auto' || data?.mode === 'http' || data?.mode === 'direct') mode = data.mode;
+      if (typeof data?.url === 'string') url = data.url.trim();
+      if (typeof data?.noProxy === 'string') noProxy = data.noProxy.trim();
+    } catch {}
+  }
+  const envUrl = (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || '').trim();
+  const effectiveUrl = mode === 'http' ? url : (mode === 'direct' ? '' : envUrl);
+  return { mode, url, noProxy, effectiveUrl };
+}
+
+function saveProxyConfig({ mode, url, noProxy }) {
+  const nextMode = mode === 'http' || mode === 'direct' ? mode : 'auto';
+  const prev = getProxyConfig();
+  const rawUrl = typeof url === 'string' ? url.trim() : '';
+  let nextUrl = prev.url;
+  if (rawUrl) {
+    nextUrl = normalizeProxyUrl(rawUrl);
+  } else if (nextMode === 'http') {
+    throw new Error('Enter a proxy URL (for example http://127.0.0.1:10808).');
+  }
+  const nextNoProxy = typeof noProxy === 'string' && (nextMode === 'http' || noProxy.trim())
+    ? noProxy.trim()
+    : prev.noProxy;
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(stateDir, 'proxy.json'), JSON.stringify({
+    mode: nextMode,
+    url: nextUrl,
+    noProxy: nextNoProxy,
+  }, null, 2) + '\n', { mode: 0o600 });
+  return getProxyConfig();
+}
+
+function applyProxyEnv(env, { requireLoopbackBypass = false } = {}) {
+  const cfg = getProxyConfig();
+  if (cfg.mode === 'http' && cfg.url) {
+    const mergedNoProxy = mergeNoProxy(cfg.noProxy, process.env.NO_PROXY, process.env.no_proxy, DEFAULT_NO_PROXY);
+    env.HTTP_PROXY = cfg.url;
+    env.HTTPS_PROXY = cfg.url;
+    env.http_proxy = cfg.url;
+    env.https_proxy = cfg.url;
+    env.NO_PROXY = mergedNoProxy;
+    env.no_proxy = mergedNoProxy;
+    env.AGY_PROXY_MODE = 'http';
+    env.AGY_PROXY_URL = cfg.url;
+    env.AGY_NO_PROXY = '1';
+    if (/^socks5h?:\/\//i.test(cfg.url)) {
+      env.ALL_PROXY = cfg.url;
+      env.all_proxy = cfg.url;
+    } else {
+      delete env.ALL_PROXY;
+      delete env.all_proxy;
+    }
+  } else if (cfg.mode === 'direct') {
+    delete env.HTTP_PROXY;
+    delete env.HTTPS_PROXY;
+    delete env.http_proxy;
+    delete env.https_proxy;
+    delete env.ALL_PROXY;
+    delete env.all_proxy;
+    delete env.AGY_PROXY_URL;
+    delete env.AGY_NO_PROXY;
+    env.AGY_PROXY_MODE = 'direct';
+    if (requireLoopbackBypass) {
+      const merged = mergeNoProxy(env.NO_PROXY, env.no_proxy, DEFAULT_NO_PROXY);
+      env.NO_PROXY = merged;
+      env.no_proxy = merged;
+    }
+  } else if (requireLoopbackBypass) {
+    const merged = mergeNoProxy(env.NO_PROXY, env.no_proxy, DEFAULT_NO_PROXY);
+    env.NO_PROXY = merged;
+    env.no_proxy = merged;
+  }
+  return env;
+}
+
+function decodeProxyPart(raw) {
+  try { return decodeURIComponent(raw); } catch { return raw; }
+}
+
+function sendHeadOverStream(stream, target, onStatus, onError) {
+  let buf = '';
+  let done = false;
+  const reqPath = `${target.pathname || '/'}${target.search || ''}`;
+  const writeReq = () => {
+    if (done) return;
+    stream.write(`HEAD ${reqPath} HTTP/1.1\r\nHost: ${target.host}\r\nConnection: close\r\n\r\n`);
+  };
+  const fail = (err) => {
+    if (done) return;
+    done = true;
+    onError(err);
+  };
+  stream.on('data', (chunk) => {
+    if (done) return;
+    buf += chunk.toString('latin1');
+    const nl = buf.indexOf('\n');
+    if (nl >= 0) {
+      const firstLine = buf.slice(0, nl).trim();
+      const m = firstLine.match(/^HTTP\/\d(?:\.\d)?\s+(\d{3})/i);
+      done = true;
+      if (m) onStatus(Number(m[1]));
+      else onError(new Error(`Unexpected HTTP response: ${firstLine.slice(0, 80)}`));
+    } else if (buf.length > 4096) {
+      fail(new Error('HTTP response header too large'));
+    }
+  });
+  stream.on('end', () => {
+    if (done) return;
+    const m = buf.trim().match(/^HTTP\/\d(?:\.\d)?\s+(\d{3})/i);
+    done = true;
+    if (m) onStatus(Number(m[1]));
+    else onError(new Error('Empty HTTP response from target'));
+  });
+  stream.on('error', fail);
+  if (stream instanceof tls.TLSSocket) stream.once('secureConnect', writeReq);
+  else writeReq();
+}
+
+async function testProxyConnection({ mode, url } = {}) {
+  const saved = getProxyConfig();
+  const effMode = ['auto', 'http', 'direct'].includes(mode) ? mode : saved.mode;
+  const rawUrl = effMode === 'direct'
+    ? ''
+    : (typeof url === 'string' && url.trim()
+      ? url.trim()
+      : (effMode === 'http' ? saved.url : saved.effectiveUrl));
+  if (effMode === 'http' && !rawUrl) {
+    return { ok: false, latencyMs: 0, proxyUrl: '', error: 'Enter a proxy URL first.' };
+  }
+  let proxyUrl = '';
+  if (rawUrl) {
+    try {
+      proxyUrl = normalizeProxyUrl(rawUrl);
+    } catch (err) {
+      return { ok: false, latencyMs: 0, proxyUrl: rawUrl, error: err?.message || 'Invalid proxy URL.' };
+    }
+  }
+
+  const testUrl = process.env.CCM_PROXY_TEST_URL || 'https://daily-cloudcode-pa.googleapis.com/';
+  const timeoutMs = 6_000;
+  const t0 = Date.now();
+
+  if (!proxyUrl || effMode === 'direct') {
+    try {
+      const res = await fetch(testUrl, { method: 'HEAD', signal: AbortSignal.timeout(timeoutMs) });
+      try { await res.body?.cancel(); } catch {}
+      return { ok: true, latencyMs: Date.now() - t0, statusCode: res.status, proxyUrl: '' };
+    } catch (err) {
+      return { ok: false, latencyMs: Date.now() - t0, proxyUrl: '', error: err?.message || 'Connection failed' };
+    }
+  }
+
+  const proxy = new URL(proxyUrl);
+  const target = new URL(testUrl);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let req = null;
+    let sock = null;
+    let tlsSock = null;
+    const timer = setTimeout(() => {
+      finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: `Timed out after ${timeoutMs}ms` });
+    }, timeoutMs);
+    timer.unref?.();
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { req?.destroy(); } catch {}
+      try { tlsSock?.destroy(); } catch {}
+      try { sock?.destroy(); } catch {}
+      resolve(result);
+    };
+
+    if (proxy.protocol === 'http:' || proxy.protocol === 'https:') {
+      const transport = proxy.protocol === 'https:' ? https : http;
+      const proxyPort = Number(proxy.port || (proxy.protocol === 'https:' ? 443 : 80));
+      const auth = (proxy.username || proxy.password)
+        ? 'Basic ' + Buffer.from(`${decodeProxyPart(proxy.username)}:${decodeProxyPart(proxy.password)}`).toString('base64')
+        : null;
+
+      if (target.protocol === 'http:') {
+        req = transport.request({
+          host: proxy.hostname,
+          port: proxyPort,
+          method: 'HEAD',
+          path: testUrl,
+          headers: {
+            Host: target.host,
+            ...(auth ? { 'Proxy-Authorization': auth } : {}),
+          },
+        }, (res) => {
+          res.resume();
+          finish({ ok: true, latencyMs: Date.now() - t0, statusCode: res.statusCode, proxyUrl });
+        });
+        req.on('error', (err) => finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: err?.message || 'Proxy connection failed' }));
+        req.end();
+        return;
+      }
+
+      const targetPort = Number(target.port || 443);
+      const authority = `${target.hostname}:${targetPort}`;
+      req = transport.request({
+        host: proxy.hostname,
+        port: proxyPort,
+        method: 'CONNECT',
+        path: authority,
+        headers: {
+          Host: authority,
+          ...(auth ? { 'Proxy-Authorization': auth } : {}),
+        },
+      });
+      req.on('connect', (res, socket) => {
+        sock = socket;
+        socket.on('error', (err) => finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: err?.message || 'Proxy socket error' }));
+        if (res.statusCode !== 200) {
+          res.resume?.();
+          return finish({
+            ok: false,
+            latencyMs: Date.now() - t0,
+            statusCode: res.statusCode,
+            proxyUrl,
+            error: `Proxy CONNECT returned HTTP ${res.statusCode}`,
+          });
+        }
+        tlsSock = tls.connect({
+          socket,
+          servername: target.hostname,
+          rejectUnauthorized: process.env.CCM_PROXY_TEST_INSECURE !== '1',
+        });
+        sendHeadOverStream(
+          tlsSock,
+          target,
+          (statusCode) => finish({ ok: true, latencyMs: Date.now() - t0, statusCode, proxyUrl }),
+          (err) => finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: err?.message || 'TLS connection failed' }),
+        );
+      });
+      req.on('response', (res) => {
+        res.resume();
+        finish({
+          ok: false,
+          latencyMs: Date.now() - t0,
+          statusCode: res.statusCode,
+          proxyUrl,
+          error: `Proxy rejected CONNECT (HTTP ${res.statusCode})`,
+        });
+      });
+      req.on('error', (err) => finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: err?.message || 'Proxy connection failed' }));
+      req.end();
+      return;
+    }
+
+    // SOCKS5 / SOCKS5h
+    const proxyPort = Number(proxy.port || 1080);
+    const hasAuth = Boolean(proxy.username || proxy.password);
+    const targetPort = Number(target.port || (target.protocol === 'https:' ? 443 : 80));
+    const socket = net.createConnection({ host: proxy.hostname, port: proxyPort });
+    sock = socket;
+    let stage = 'greeting';
+    let buf = Buffer.alloc(0);
+
+    const sendConnectReq = () => {
+      stage = 'connect';
+      const hostBuf = Buffer.from(target.hostname, 'utf8');
+      if (hostBuf.length > 255) {
+        return finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: 'Target host too long for SOCKS5' });
+      }
+      const portBuf = Buffer.alloc(2);
+      portBuf.writeUInt16BE(targetPort, 0);
+      socket.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]), hostBuf, portBuf]));
+    };
+
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length > 0 && !settled) {
+        if (stage === 'greeting') {
+          if (buf.length < 2) return;
+          const ver = buf[0];
+          const method = buf[1];
+          buf = buf.subarray(2);
+          if (ver !== 0x05) return finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: 'Invalid SOCKS5 greeting' });
+          if (method === 0xff) return finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: 'SOCKS5 auth method rejected' });
+          if (method === 0x02) {
+            if (!hasAuth) return finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: 'SOCKS5 proxy requires credentials' });
+            const uBuf = Buffer.from(decodeProxyPart(proxy.username), 'utf8');
+            const pBuf = Buffer.from(decodeProxyPart(proxy.password), 'utf8');
+            stage = 'auth';
+            socket.write(Buffer.concat([Buffer.from([0x01, uBuf.length]), uBuf, Buffer.from([pBuf.length]), pBuf]));
+            continue;
+          }
+          if (method !== 0x00) return finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: `Unsupported SOCKS5 auth method ${method}` });
+          sendConnectReq();
+          continue;
+        }
+        if (stage === 'auth') {
+          if (buf.length < 2) return;
+          const ok = buf[1] === 0x00;
+          buf = buf.subarray(2);
+          if (!ok) return finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: 'SOCKS5 authentication failed' });
+          sendConnectReq();
+          continue;
+        }
+        if (stage === 'connect') {
+          if (buf.length < 4) return;
+          if (buf[0] !== 0x05) return finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: 'Invalid SOCKS5 reply' });
+          if (buf[1] !== 0x00) return finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: `SOCKS5 connect failed (code ${buf[1]})` });
+          const atyp = buf[3];
+          let need = 0;
+          if (atyp === 1) need = 4 + 4 + 2;
+          else if (atyp === 4) need = 4 + 16 + 2;
+          else if (atyp === 3) {
+            if (buf.length < 5) return;
+            need = 4 + 1 + buf[4] + 2;
+          } else {
+            return finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: `Unsupported SOCKS5 address type ${atyp}` });
+          }
+          if (buf.length < need) return;
+          buf = buf.subarray(need);
+          socket.off('data', onData);
+          if (target.protocol === 'https:') {
+            tlsSock = tls.connect({
+              socket,
+              servername: target.hostname,
+              rejectUnauthorized: process.env.CCM_PROXY_TEST_INSECURE !== '1',
+            });
+            sendHeadOverStream(
+              tlsSock,
+              target,
+              (statusCode) => finish({ ok: true, latencyMs: Date.now() - t0, statusCode, proxyUrl }),
+              (err) => finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: err?.message || 'TLS connection failed' }),
+            );
+          } else {
+            sendHeadOverStream(
+              socket,
+              target,
+              (statusCode) => finish({ ok: true, latencyMs: Date.now() - t0, statusCode, proxyUrl }),
+              (err) => finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: err?.message || 'HTTP check failed' }),
+            );
+          }
+          return;
+        }
+      }
+    };
+
+    socket.on('connect', () => {
+      socket.write(hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]));
+    });
+    socket.on('data', onData);
+    socket.on('error', (err) => finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: err?.message || 'SOCKS5 connection failed' }));
+    socket.on('close', () => {
+      if (!settled) finish({ ok: false, latencyMs: Date.now() - t0, proxyUrl, error: 'SOCKS5 proxy closed connection' });
+    });
+  });
+}
+
 /** Who AGY is signed in as here: reads ~/.gemini/antigravity-cli/antigravity-oauth-token, Gemini API key, or falls back to `auth status --json`. */
 function authStatus() {
   if (process.env.CCM_LEGACY_PROTO === '1') {
@@ -3924,6 +5887,13 @@ function authStatus() {
   const dailyApiLimitUsd = getDailyApiLimitUsd();
   const todayApiUsd = todayApiCostUsd();
   const oauth = readGoogleOAuthInfo();
+  const renewalMeta = {
+    autoRenew: isAutoRenewEnabled(),
+    tokenExpiresAt: oauth?.expiresAt ?? 0,
+    lastRenewedAt: oauthRenewalState.lastRenewedAt || 0,
+    needsRelogin: oauthRenewalState.needsRelogin,
+    ...(oauthRenewalState.lastError ? { renewalError: oauthRenewalState.lastError } : {}),
+  };
 
   if (provider === 'gemini' && geminiKey) {
     return Promise.resolve({
@@ -3937,6 +5907,7 @@ function authStatus() {
       maskedGeminiKey,
       dailyApiLimitUsd,
       todayApiUsd,
+      ...renewalMeta,
     });
   }
 
@@ -3952,6 +5923,7 @@ function authStatus() {
       maskedGeminiKey,
       dailyApiLimitUsd,
       todayApiUsd,
+      ...renewalMeta,
     });
   }
 
@@ -3967,6 +5939,7 @@ function authStatus() {
       maskedGeminiKey,
       dailyApiLimitUsd,
       todayApiUsd,
+      ...renewalMeta,
     });
   }
   if (geminiKey) {
@@ -3981,6 +5954,7 @@ function authStatus() {
       maskedGeminiKey,
       dailyApiLimitUsd,
       todayApiUsd,
+      ...renewalMeta,
     });
   }
   return new Promise((resolve) => execFile(claudeBin, ['auth', 'status', '--json'], { timeout: 15_000 }, (err, stdout) => {
@@ -4076,22 +6050,248 @@ function listRepos() {
   return found.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-// Creates a folder for new work under one of the roots. It is kept within the depth listRepos()
-// scans and made a git repository so it shows up in the repo picker.
-async function makeFolder(root, name) {
-  const base = root == null ? opts.roots[0] : path.resolve(String(root));
-  if (!opts.roots.includes(base)) throw new Error(`Not one of the bridge's --roots: ${base}`);
-  const parts = String(name ?? '').trim().split('/').filter(Boolean);
-  if (!parts.length) throw new Error('Enter a folder name');
-  if (parts.length > 2) throw new Error('Use at most one subfolder (a/b); deeper folders are not scanned');
-  if (parts.some((p) => p.startsWith('.') || p === 'node_modules')) throw new Error('Folder names can\'t start with a dot');
-  const dir = path.join(base, ...parts);
-  if (fs.existsSync(dir)) throw new Error(`Already exists: ${dir}`);
-  fs.mkdirSync(path.dirname(dir), { recursive: true });
-  fs.mkdirSync(dir);
-  await new Promise((resolve, reject) => execFile('git', ['init', '-q'], { cwd: dir }, (err, _out, stderr) =>
-    err ? reject(new Error(`Created ${dir}, but git init failed: ${stderr.trim() || err.message}`)) : resolve()));
+function shQuote(s) {
+  return `'${String(s).replace(/'/g, "'\\''")}'`;
+}
+
+function execSu(script, timeout = 15_000) {
+  return new Promise((resolve, reject) => {
+    execFile(process.env.CCM_SU ?? 'su', ['-c', script], { timeout, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) reject(new Error(stderr?.trim() || err.message));
+      else resolve(stdout);
+    });
+  });
+}
+
+function safeRealpath(p) {
+  try { return fs.realpathSync(p); } catch { return path.resolve(p); }
+}
+
+function isChrootHomePath(targetPath) {
+  const resolved = safeRealpath(targetPath);
+  const chrootResolved = safeRealpath(CHROOT_HOME);
+  return resolved === chrootResolved || resolved.startsWith(chrootResolved + path.sep) ||
+    targetPath === CHROOT_HOME || targetPath.startsWith(CHROOT_HOME + path.sep);
+}
+
+// Aligns SELinux labels (without touching the Termux home or Debian rootfs) so Termux's uid can
+// natively read/write chroot home folders even when files inside /data/ccm/home were created with
+// a system/root context.
+async function ensureChrootHomeAccess(targetPath = CHROOT_HOME) {
+  if (!rootAvailable || (typeof process.getuid === 'function' && process.getuid() === 0)) return false;
+  const target = path.resolve(targetPath);
+  const home = os.homedir();
+  const baseDir = path.dirname(CHROOT_HOME);
+  const script = [
+    `home=${shQuote(home)}`,
+    `base=${shQuote(baseDir)}`,
+    `chome=${shQuote(CHROOT_HOME)}`,
+    `target=${shQuote(target)}`,
+    `label=$(ls -dZ "$home" 2>/dev/null | awk '{print $1}')`,
+    `tuid=$(stat -c %u "$home" 2>/dev/null || id -u)`,
+    `[ -n "$label" ] && [ -e "$base" ] && chcon "$label" "$base" 2>/dev/null || true`,
+    `[ -n "$label" ] && [ -e "$chome" ] && chcon -h "$label" "$chome" 2>/dev/null || true`,
+    `if [ -e "$target" ]; then`,
+    `  [ -n "$label" ] && chcon -hR "$label" "$target" 2>/dev/null || true`,
+    `  chown -R "$tuid:$tuid" "$target" 2>/dev/null || true`,
+    `fi`,
+  ].join('\n');
+  try {
+    await execSu(script, 20_000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function repairChrootRootsAtStartup() {
+  if (!rootAvailable) return;
+  let hasChrootHome = false;
+  try { hasChrootHome = fs.existsSync(CHROOT_HOME); } catch {}
+  if (!hasChrootHome) {
+    try { hasChrootHome = (await execSu(`[ -d ${shQuote(CHROOT_HOME)} ] && echo 1 || echo 0`, 5_000)).trim() === '1'; } catch {}
+  }
+  if (!hasChrootHome) return;
+  let needBaseRepair = false;
+  try { fs.readdirSync(CHROOT_HOME); } catch { needBaseRepair = true; }
+  if (needBaseRepair) {
+    await ensureChrootHomeAccess(CHROOT_HOME);
+  } else {
+    try {
+      for (const e of fs.readdirSync(CHROOT_HOME, { withFileTypes: true })) {
+        if (!e.isDirectory() || e.name.startsWith('.')) continue;
+        const full = path.join(CHROOT_HOME, e.name);
+        try { fs.accessSync(full, fs.constants.R_OK | fs.constants.X_OK); fs.readdirSync(full); } catch {
+          await ensureChrootHomeAccess(full);
+        }
+      }
+    } catch {}
+  }
+  if (!opts.explicitRoots) {
+    const canRead = (() => { try { fs.accessSync(CHROOT_HOME, fs.constants.R_OK | fs.constants.X_OK); return fs.statSync(CHROOT_HOME).isDirectory(); } catch { return false; } })();
+    if (canRead && safeRealpath(CHROOT_HOME) !== safeRealpath(os.homedir()) && !opts.roots.includes(CHROOT_HOME)) {
+      opts.roots.push(CHROOT_HOME);
+    }
+  }
+}
+
+async function listDirectoryWithRoot(dir, showHidden) {
+  const trimmed = dir === '/' ? '' : dir.replace(/\/+$/, '');
+  const globs = showHidden ? `"$base"/* "$base"/.[!.]* "$base"/..?*` : `"$base"/*`;
+  const script = [
+    `d=${shQuote(dir)}`,
+    `base=${shQuote(trimmed)}`,
+    `[ -d "$d" ] || { echo "NOT_DIR" >&2; exit 2; }`,
+    `for f in ${globs}; do`,
+    `  [ -e "$f" ] || [ -L "$f" ] || continue`,
+    `  b=\${f##*/}`,
+    `  [ "$b" = "." ] || [ "$b" = ".." ] && continue`,
+    `  if [ -d "$f" ]; then`,
+    `    g=0`,
+    `    [ -e "$f/.git" ] && g=1`,
+    `    printf 'D:%s:%s\\0' "$g" "$b"`,
+    `  else`,
+    `    printf 'F:0:%s\\0' "$b"`,
+    `  fi`,
+    `done`,
+  ].join('\n');
+  const raw = await execSu(script, 15_000);
+  const dirs = [];
+  const files = [];
+  for (const rec of raw.split('\0')) {
+    if (rec.length < 5) continue;
+    const isDir = rec[0] === 'D';
+    const isGit = rec[2] === '1';
+    const name = rec.slice(4);
+    const full = path.join(dir, name);
+    if (isDir) dirs.push({ name, path: full, isDir: true, isGit });
+    else files.push({ name, path: full, isDir: false, isGit: false });
+  }
+  return { dirs, files };
+}
+
+// Creates a folder for new work under one of the --roots (or inside an explicit parent folder
+// from the in-app file browser). Does not initialize a git repository unless options.git is true.
+async function makeFolder(root, name, options = {}) {
+  const initGit = options === true || Boolean(options?.git);
+  const parent = options && typeof options === 'object' ? options.parent : null;
+  let dir;
+  let useRoot = false;
+  if (parent != null && String(parent).trim() !== '') {
+    const base = path.resolve(String(parent).trim().replace(/^~(?=\/|$)/, os.homedir()));
+    if (isChrootHomePath(base)) await ensureChrootHomeAccess(base);
+    let baseIsDir = false;
+    try { baseIsDir = fs.existsSync(base) && fs.statSync(base).isDirectory(); } catch {}
+    if (!baseIsDir && rootAvailable) {
+      try { baseIsDir = (await execSu(`[ -d ${shQuote(base)} ] && echo 1 || echo 0`, 5_000)).trim() === '1'; useRoot = baseIsDir; } catch {}
+    }
+    if (!baseIsDir) throw new Error(`Not a folder: ${base}`);
+    const trimmed = String(name ?? '').trim();
+    if (!trimmed || trimmed.includes('/') || trimmed.includes('\\')) throw new Error('Enter a single folder name');
+    if (trimmed === '.' || trimmed === '..' || trimmed.startsWith('.') || trimmed === 'node_modules') {
+      throw new Error('Folder names can\'t start with a dot');
+    }
+    dir = path.join(base, trimmed);
+    if (!useRoot) {
+      try { fs.accessSync(base, fs.constants.W_OK | fs.constants.X_OK); } catch { if (rootAvailable) useRoot = true; }
+    }
+  } else {
+    const base = root == null ? opts.roots[0] : path.resolve(String(root));
+    if (!opts.roots.includes(base)) throw new Error(`Not one of the bridge's --roots: ${base}`);
+    if (isChrootHomePath(base)) await ensureChrootHomeAccess(base);
+    const parts = String(name ?? '').trim().split('/').filter(Boolean);
+    if (!parts.length) throw new Error('Enter a folder name');
+    if (parts.length > 2) throw new Error('Use at most one subfolder (a/b); deeper folders are not scanned');
+    if (parts.some((p) => p === '.' || p === '..' || p.startsWith('.') || p === 'node_modules')) {
+      throw new Error('Folder names can\'t start with a dot');
+    }
+    dir = path.join(base, ...parts);
+  }
+  if (!useRoot) {
+    if (fs.existsSync(dir)) throw new Error(`Already exists: ${dir}`);
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
+    fs.mkdirSync(dir);
+  } else {
+    await execSu([
+      `dir=${shQuote(dir)}`,
+      `[ -e "$dir" ] && { echo "Already exists: $dir" >&2; exit 2; }`,
+      `mkdir -p "$dir"`,
+    ].join('\n'), 10_000);
+    if (isChrootHomePath(dir)) await ensureChrootHomeAccess(dir);
+  }
+  if (initGit) {
+    if (!useRoot) {
+      await new Promise((resolve, reject) => execFile('git', ['init', '-q'], { cwd: dir }, (err, _out, stderr) =>
+        err ? reject(new Error(`Created ${dir}, but git init failed: ${stderr.trim() || err.message}`)) : resolve()));
+    } else {
+      await execSu(`git -C ${shQuote(dir)} init -q`, 10_000);
+    }
+  }
   return dir;
+}
+
+// Lists subdirectories (and a capped preview of files) at targetPath for the in-app file browser.
+async function listDirectory(targetPath, showHidden = false) {
+  const raw = targetPath == null ? '' : String(targetPath).trim();
+  const base = raw ? raw.replace(/^~(?=\/|$)/, os.homedir()) : (opts.roots[0] || os.homedir());
+  const dir = path.resolve(base);
+  if (isChrootHomePath(dir)) {
+    let readable = false;
+    try { fs.accessSync(dir, fs.constants.R_OK | fs.constants.X_OK); readable = true; } catch {}
+    if (!readable) await ensureChrootHomeAccess(dir);
+  }
+  let dirs = [];
+  let files = [];
+  let usedDirect = false;
+  try {
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`Not a folder: ${dir}`);
+    const dirents = fs.readdirSync(dir, { withFileTypes: true });
+    for (const e of dirents) {
+      if (!showHidden && e.name.startsWith('.')) continue;
+      const full = path.join(dir, e.name);
+      let isDir = e.isDirectory();
+      if (!isDir && e.isSymbolicLink()) {
+        try { isDir = fs.statSync(full).isDirectory(); } catch { isDir = false; }
+      }
+      if (isDir) {
+        let isGit = false;
+        try { isGit = fs.existsSync(path.join(full, '.git')); } catch {}
+        dirs.push({ name: e.name, path: full, isDir: true, isGit });
+      } else {
+        files.push({ name: e.name, path: full, isDir: false, isGit: false });
+      }
+    }
+    usedDirect = true;
+  } catch (e) {
+    if (rootAvailable && (e.code === 'EACCES' || String(e.message || '').startsWith('Not a folder:'))) {
+      try {
+        const listed = await listDirectoryWithRoot(dir, showHidden);
+        dirs = listed.dirs;
+        files = listed.files;
+      } catch (rootErr) {
+        if (String(rootErr.message || '').includes('NOT_DIR')) throw new Error(`Not a folder: ${dir}`);
+        throw e;
+      }
+    } else {
+      throw e;
+    }
+  }
+  if (!usedDirect && isChrootHomePath(dir)) await ensureChrootHomeAccess(dir);
+  dirs.sort((a, b) => a.name.localeCompare(b.name));
+  files.sort((a, b) => a.name.localeCompare(b.name));
+  const parent = path.dirname(dir);
+  let hasChrootRootfs = false;
+  try { hasChrootRootfs = fs.existsSync(CHROOT_ROOTFS) && fs.statSync(CHROOT_ROOTFS).isDirectory(); } catch {}
+  return {
+    path: dir,
+    parent: parent === dir ? null : parent,
+    home: os.homedir(),
+    roots: opts.roots,
+    chrootRootfs: hasChrootRootfs && (rootAvailable || (() => { try { fs.readdirSync(CHROOT_ROOTFS); return true; } catch { return false; } })())
+      ? CHROOT_ROOTFS
+      : undefined,
+    entries: [...dirs, ...files.slice(0, 200)],
+  };
 }
 
 function git(cwd, args) {
@@ -4114,8 +6314,9 @@ async function workingDiff(cwd) {
 // ---------- clients ----------
 
 class Client {
-  constructor(socket) {
+  constructor(socket, transportName = 'tcp') {
     this.socket = socket;
+    this.transportName = transportName;
     this.authed = false;
     this.subs = new Set();
     this.voices = new Map(); // dictations in progress, by the app's id (see voice.mjs)
@@ -4156,10 +6357,29 @@ class Client {
         this.authed = true;
         clearTimeout(this.helloTimer);
         clients.add(this);
-        this.send({ ev: 'hello', version: VERSION, host: os.hostname(), platform: process.platform, roots: opts.roots, root: rootAvailable });
+        this.send({
+          ev: 'hello',
+          version: VERSION,
+          engine: 'v2',
+          transport: this.transportName,
+          capabilities: ['ws', 'http_images', 'delta_sync', 'client_msg_id', 'hot_model_switch', 'dynamic_models'],
+          host: os.hostname(),
+          platform: process.platform,
+          roots: opts.roots,
+          root: rootAvailable,
+        });
         this.send({ ev: 'sessions', sessions: [...sessions.values()].map((s) => s.summary()) });
         if (limits) this.send({ ev: 'limits', limits });
+        if (modelsCatalog.models.length > 0) {
+          this.send({
+            ev: 'models',
+            models: modelsCatalog.models,
+            efforts: modelsCatalog.efforts,
+            updatedAt: modelsCatalog.updatedAt,
+          });
+        }
         refreshAgyLimits(false);
+        refreshAgyModels(false).catch(() => {});
         for (const s of sessions.values()) for (const req of s.pending.values()) this.send({ ev: 'approval', sid: s.id, title: s.title, request: req });
       } else {
         this.send({ ev: 'error', message: 'Unauthorized' });
@@ -4173,32 +6393,62 @@ class Client {
     switch (msg.op) {
       case 'ping': this.send({ ev: 'pong', ref }); break;
       case 'repos': this.send({ ev: 'repos', ref, repos: listRepos() }); break;
+      case 'models': {
+        if (msg.refresh === true || modelsCatalog.models.length === 0) {
+          await refreshAgyModels(true);
+        } else {
+          refreshAgyModels(false).catch(() => {});
+        }
+        this.send({
+          ev: 'models',
+          ref,
+          models: modelsCatalog.models,
+          efforts: modelsCatalog.efforts,
+          updatedAt: modelsCatalog.updatedAt,
+        });
+        break;
+      }
+      case 'skills': {
+        const targetCwd = msg.cwd
+          ? path.resolve(String(msg.cwd).replace(/^~/, os.homedir()))
+          : (s ? s.cwd : null);
+        this.send({ ev: 'skills', ref, cwd: targetCwd, skills: listSkills(targetCwd) });
+        break;
+      }
+      case 'ls': this.send({ ev: 'ls', ref, ...(await listDirectory(msg.path, !!msg.showHidden)) }); break;
       case 'mkdir': {
-        const created = await makeFolder(msg.root, msg.name);
+        const created = await makeFolder(msg.root, msg.name, { git: msg.git === true, parent: msg.parent });
         this.send({ ev: 'repos', ref, repos: listRepos(), created });
         break;
       }
       case 'sessions': this.send({ ev: 'sessions', ref, sessions: [...sessions.values()].map((x) => x.summary()) }); break;
       case 'start': {
         const cwd = path.resolve(String(msg.cwd ?? '').replace(/^~/, os.homedir()));
+        if (isChrootHomePath(cwd)) await ensureChrootHomeAccess(cwd);
         if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new Error(`Not a folder: ${cwd}`);
         const prompt = String(msg.prompt ?? '').trim();
         const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
         if (!prompt && !attachments.length) throw new Error('Empty prompt');
         const mode = MODES.includes(msg.mode) ? msg.mode : (process.env.CCM_LEGACY_PROTO === '1' ? 'default' : 'bypassPermissions');
         const title = prompt.split('\n')[0].slice(0, 100) || `Attached ${attachments.map((a) => a.name).join(', ')}`.slice(0, 100);
-        const session = new Session({ id: randomUUID(), cwd, title, model: msg.model || null, effort: msg.effort, mode, autoContinue: !!msg.autoContinue });
+        const useSwarm = !!msg.swarm;
+        const skill = typeof msg.skill === 'string' && msg.skill.trim() ? msg.skill.trim() : null;
+        const session = new Session({ id: randomUUID(), cwd, title, model: msg.model || null, effort: msg.effort, mode, autoContinue: !!msg.autoContinue, swarmMode: useSwarm, skill });
         sessions.set(session.id, session);
-        this.subs.add(session.id);
-        try { session.sendUser(prompt, attachments); } catch (e) {
+        try { session.sendUser(prompt, attachments, { swarm: useSwarm, skill }); } catch (e) {
           sessions.delete(session.id);
           session.archived = true;
           session.stop();
           fs.rm(session.attachmentsDir, { recursive: true, force: true }, () => {});
           throw e;
         }
+        this.subs.add(session.id);
         session.persistMeta();
         this.send({ ev: 'started', ref, session: session.summary() });
+        if (session.seqEvents.length > 0) {
+          const first = session.seqEvents[0];
+          this.send({ ev: 'cli', sid: session.id, seq: first.seq, msg: first.msg });
+        }
         break;
       }
       case 'term_open': {
@@ -4219,30 +6469,67 @@ class Client {
       case 'term_detach': terminals.get(String(msg.id ?? ''))?.clients.delete(this); break;
       case 'term_close': terminalFor(msg.id).close(); break;
       case 'auth': this.send({ ev: 'auth', ref, auth: await authStatus() }); break;
+      case 'renew_auth': {
+        const res = await renewGoogleOAuth({ force: true, reason: 'manual' });
+        const auth = res.auth ?? await authStatus();
+        this.send({ ev: 'auth', ref, ok: Boolean(res.ok), ...(res.error ? { error: res.error } : {}), auth });
+        break;
+      }
       case 'set_auth': {
-        const provider = msg.provider === 'gemini' ? 'gemini' : (msg.provider === 'hybrid' ? 'hybrid' : 'google');
+        if (typeof msg.autoRenew === 'boolean') {
+          setAutoRenewEnabled(msg.autoRenew);
+        }
+        const provider = msg.provider !== undefined && msg.provider !== null
+          ? (msg.provider === 'gemini' ? 'gemini' : (msg.provider === 'hybrid' ? 'hybrid' : 'google'))
+          : getConfiguredProvider();
         const apiKey = typeof msg.apiKey === 'string' ? msg.apiKey.trim() : null;
         if (apiKey) saveGeminiApiKey(apiKey);
         if (msg.dailyApiLimitUsd !== undefined && msg.dailyApiLimitUsd !== null) {
           setDailyApiLimitUsd(Number(msg.dailyApiLimitUsd));
         }
-        if ((provider === 'gemini' || provider === 'hybrid') && !getGeminiApiKey()) {
+        if (msg.provider !== undefined && (provider === 'gemini' || provider === 'hybrid') && !getGeminiApiKey()) {
           throw new Error('Enter a Gemini API key first.');
         }
-        setAgyModelProvider(provider);
-        for (const sess of sessions.values()) {
-          sess.hydrogenSubUnsupported = false;
-          if (provider !== 'hybrid') sess.hybridSpilloverUntil = null;
-          sess.restartProcessForNextTurn();
-          if (sess.status === 'idle' && !sess.spilloverNotified && !sess.hybridSpilloverUntil) {
-            const desired = sess.resolveSessionRouting();
-            sess.activeBilling = desired.billing;
-            sess.effectiveModel = desired.model;
-            sess.persistMeta();
-            broadcast({ ev: 'session', session: sess.summary() });
+        if (msg.provider !== undefined || apiKey) {
+          setAgyModelProvider(provider);
+          for (const sess of sessions.values()) {
+            sess.hydrogenSubUnsupported = false;
+            if (provider !== 'hybrid') {
+              sess.clearBucketCooldowns();
+            }
+            sess.restartProcessForNextTurn();
+            if (sess.status === 'idle' && !sess.spilloverNotified && !sess.hasActiveBucketCooldown()) {
+              const desired = sess.resolveSessionRouting();
+              sess.activeBilling = desired.billing;
+              sess.effectiveModel = desired.model;
+              sess.persistMeta();
+              broadcast({ ev: 'session', session: sess.summary() });
+            }
           }
         }
         this.send({ ev: 'auth', ref, auth: await authStatus() });
+        if (msg.provider !== undefined || apiKey) refreshAgyModels(true).catch(() => {});
+        break;
+      }
+      case 'proxy':
+        this.send({ ev: 'proxy', ref, proxy: getProxyConfig() });
+        break;
+      case 'set_proxy': {
+        const proxy = saveProxyConfig({
+          mode: msg.mode,
+          url: msg.url,
+          noProxy: msg.noProxy,
+        });
+        for (const sess of sessions.values()) {
+          sess.restartProcessForNextTurn();
+        }
+        this.send({ ev: 'proxy', ref, proxy });
+        refreshAgyModels(true).catch(() => {});
+        break;
+      }
+      case 'test_proxy': {
+        const result = await testProxyConnection({ mode: msg.mode, url: msg.url });
+        this.send({ ev: 'proxy_test', ref, result });
         break;
       }
       case 'voice_start': {
@@ -4291,12 +6578,63 @@ class Client {
         this.send({ ev: 'started', ref, session: session.summary() });
         break;
       }
-      case 'subscribe':
+      case 'subscribe': {
         s.syncFromCli();
         s.backfillImages();
         this.subs.add(s.id);
-        this.send({ ev: 'history', sid: s.id, session: s.summary(), events: historyEvents(s.events), pending: [...s.pending.values()] });
+        const afterSeq = Number(msg.afterSeq);
+        if (Number.isInteger(afterSeq) && afterSeq > 0) {
+          if (afterSeq === s.lastSeq) {
+            this.send({
+              ev: 'events_delta',
+              ...(ref !== undefined ? { ref } : {}),
+              sid: s.id,
+              session: s.summary(),
+              fromSeq: afterSeq,
+              toSeq: s.lastSeq,
+              lastSeq: s.lastSeq,
+              events: [],
+              pending: [...s.pending.values()],
+            });
+            break;
+          }
+          const minSeq = s.seqEvents.length ? s.seqEvents[0].seq : s.lastSeq + 1;
+          if (afterSeq < s.lastSeq && afterSeq >= minSeq - 1) {
+            const delta = s.seqEvents.filter((e) => e.seq > afterSeq).map((e) => ({ ...e.msg, seq: e.seq }));
+            let deltaBytes = 0;
+            let fits = true;
+            for (const ev of delta) {
+              deltaBytes += JSON.stringify(ev).length + 2;
+              if (deltaBytes > MAX_HISTORY_BYTES) { fits = false; break; }
+            }
+            if (fits) {
+              this.send({
+                ev: 'events_delta',
+                ...(ref !== undefined ? { ref } : {}),
+                sid: s.id,
+                session: s.summary(),
+                fromSeq: afterSeq,
+                toSeq: s.lastSeq,
+                lastSeq: s.lastSeq,
+                events: delta,
+                pending: [...s.pending.values()],
+              });
+              break;
+            }
+          }
+        }
+        this.send({
+          ev: 'history',
+          ...(ref !== undefined ? { ref } : {}),
+          sid: s.id,
+          seq: s.lastSeq,
+          lastSeq: s.lastSeq,
+          session: s.summary(),
+          events: historyEvents(s.events),
+          pending: [...s.pending.values()],
+        });
         break;
+      }
       case 'unsubscribe': this.subs.delete(s.id); break;
       case 'image': {
         const image = String(msg.image ?? '');
@@ -4306,7 +6644,29 @@ class Client {
         this.send({ ev: 'image', ref, sid: s.id, image, mime: IMAGE_MIME[image.split('.').pop()], data });
         break;
       }
-      case 'send': s.sendUser(String(msg.text ?? ''), msg.attachments); break;
+      case 'send': {
+        const clientMsgId = typeof msg.clientMsgId === 'string' && msg.clientMsgId.trim() ? msg.clientMsgId.trim() : null;
+        if (clientMsgId && s.seenClientMsgs.has(clientMsgId)) {
+          if (ref || clientMsgId) this.send({ ev: 'sent', ref, sid: s.id, clientMsgId, deduplicated: true });
+          break;
+        }
+        if (clientMsgId) s.seenClientMsgs.add(clientMsgId);
+        const skill = typeof msg.skill === 'string' && msg.skill.trim() ? msg.skill.trim() : undefined;
+        s.sendUser(String(msg.text ?? ''), msg.attachments, { swarm: !!msg.swarm, ...(skill ? { skill } : {}) });
+        if (ref || clientMsgId) this.send({ ev: 'sent', ref, sid: s.id, clientMsgId, deduplicated: false });
+        break;
+      }
+      case 'skill': {
+        const skillName = typeof msg.skill === 'string' && msg.skill.trim() ? msg.skill.trim() : null;
+        s.setSkill(skillName);
+        break;
+      }
+      case 'swarm_mode': s.setSwarmMode(!!msg.on); break;
+      case 'swarm_board': {
+        const state = s.readSwarmFull();
+        this.send({ ev: 'swarm_board', ref, sid: s.id, swarm: state?.summary ?? null, messages: state?.messages ?? [] });
+        break;
+      }
       case 'cwd': await s.moveTo(msg.cwd); this.send({ ev: 'session', ref, session: s.summary() }); break;
       case 'auto_continue': s.setAutoContinue(!!msg.on); break;
       // From the app's alarm at a task's resumeAt, which wakes the phone: check now.
@@ -4324,10 +6684,21 @@ class Client {
       case 'model':
         s.setModel(msg.model ? String(msg.model) : null);
         break;
-      case 'effort':
-        if (msg.effort != null && !EFFORTS.includes(msg.effort)) throw new Error(`Unknown effort: ${msg.effort}`);
-        s.setEffort(msg.effort ?? null);
+      case 'effort': {
+        if (msg.effort != null) {
+          if (modelsCatalog.efforts.length === 0 && modelsRefreshInFlight) {
+            await modelsRefreshInFlight.catch(() => {});
+          }
+          const norm = normalizeEffortId(String(msg.effort));
+          if (!norm || !isSupportedEffortInCatalog(modelsCatalog, norm)) {
+            throw new Error(`Unknown effort: ${msg.effort}`);
+          }
+          s.setEffort(norm);
+        } else {
+          s.setEffort(null);
+        }
         break;
+      }
       case 'interrupt': s.interrupt(); break;
       case 'stop': s.stop(); break;
       case 'archive':
@@ -4373,7 +6744,7 @@ function sendToSubscribers(sid, obj) { for (const c of clients) if (c.subs.has(s
 // ---------- main ----------
 
 isolateAgyApiKeyFiles();
-loadSessions();
+await loadSessions();
 syncTermuxWakeLock();
 function resumeDue(fromTick = false) {
   for (const s of sessions.values()) {
@@ -4382,16 +6753,27 @@ function resumeDue(fromTick = false) {
       s.runPendingWakeupRetry();
     }
   }
+  if (fromTick) checkAndRenewOAuth(false).catch(() => {});
 }
 resumeDue();
 setInterval(resumeDue, RESUME_CHECK_MS);
 setInterval(updatePorts, PORTS_CHECK_MS);
+scheduleOAuthRenewal();
+checkAndRenewOAuth(false).catch(() => {});
+setInterval(() => checkAndRenewOAuth(false).catch(() => {}), OAUTH_RENEW_CHECK_MS).unref();
+setInterval(() => {
+  if (!clients.size) return;
+  for (const s of sessions.values()) {
+    if (s.cliSessionId || s.link) s.syncSwarmState();
+  }
+}, 3_000).unref();
 setInterval(() => {
   if (clients.size > 0 && [...sessions.values()].some((s) => s.status === 'working')) {
     refreshAgyLimits(false);
   }
 }, 15_000).unref();
 rootAvailable = await detectRoot();
+await repairChrootRootsAtStartup();
 const gatewayPortFile = path.join(stateDir, 'gateway-port');
 let savedGatewayPort = 0;
 try {
@@ -4410,7 +6792,302 @@ if (carbonGateway) {
   carbonGatewayUrl = carbonGateway.url;
   try { fs.writeFileSync(gatewayPortFile, String(carbonGateway.port) + '\n', { mode: 0o600 }); } catch {}
 }
-const server = net.createServer((socket) => new Client(socket));
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_WS_PAYLOAD = 32 * 1024 * 1024;
+const HTTP_START_RE = /^(GET|POST|HEAD|PUT|DELE|OPTI|PATC)/;
+
+function buildWsFrame(opcode, payloadBuf) {
+  const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf ?? '', 'utf8');
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function extractHttpToken(req, urlObj) {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string' && /^Bearer\s+/i.test(auth)) {
+    return auth.replace(/^Bearer\s+/i, '').trim();
+  }
+  const q = urlObj?.searchParams?.get('token');
+  return q ? q.trim() : null;
+}
+
+class WsSocketAdapter extends EventEmitter {
+  constructor(rawSocket, head) {
+    super();
+    this.rawSocket = rawSocket;
+    this.destroyed = false;
+    this.buf = Buffer.alloc(0);
+    this.fragOpcode = 0;
+    this.fragChunks = [];
+    this.fragBytes = 0;
+
+    rawSocket.setKeepAlive(true, 30_000);
+    rawSocket.on('data', (chunk) => this.onRawData(chunk));
+    rawSocket.on('close', () => {
+      this.destroyed = true;
+      this.emit('close');
+    });
+    rawSocket.on('error', (err) => this.emit('error', err));
+    if (head && head.length) {
+      queueMicrotask(() => this.onRawData(head));
+    }
+  }
+
+  setEncoding() {}
+  setKeepAlive(enable, delay) { this.rawSocket.setKeepAlive(enable, delay); }
+
+  write(data) {
+    if (this.destroyed || this.rawSocket.destroyed) return false;
+    const str = typeof data === 'string' ? data.replace(/\n$/, '') : data.toString('utf8').replace(/\n$/, '');
+    try {
+      return this.rawSocket.write(buildWsFrame(0x1, Buffer.from(str, 'utf8')));
+    } catch {
+      return false;
+    }
+  }
+
+  end() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    try { this.rawSocket.write(buildWsFrame(0x8, Buffer.alloc(0))); } catch {}
+    try { this.rawSocket.end(); } catch {}
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    try { this.rawSocket.destroy(); } catch {}
+  }
+
+  onRawData(chunk) {
+    this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
+    while (this.buf.length >= 2) {
+      const b0 = this.buf[0];
+      const b1 = this.buf[1];
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let payloadLen = b1 & 0x7f;
+      let offset = 2;
+
+      if (payloadLen === 126) {
+        if (this.buf.length < 4) return;
+        payloadLen = this.buf.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        if (this.buf.length < 10) return;
+        const bigLen = this.buf.readBigUInt64BE(2);
+        if (bigLen > BigInt(MAX_WS_PAYLOAD)) { this.destroy(); return; }
+        payloadLen = Number(bigLen);
+        offset = 10;
+      }
+
+      if (payloadLen > MAX_WS_PAYLOAD) { this.destroy(); return; }
+      const maskLen = masked ? 4 : 0;
+      if (this.buf.length < offset + maskLen + payloadLen) return;
+
+      const maskKey = masked ? this.buf.subarray(offset, offset + 4) : null;
+      offset += maskLen;
+      const payload = Buffer.from(this.buf.subarray(offset, offset + payloadLen));
+      this.buf = this.buf.subarray(offset + payloadLen);
+
+      if (masked && maskKey) {
+        for (let i = 0; i < payload.length; i++) payload[i] ^= maskKey[i & 3];
+      }
+
+      if (opcode === 0x8) {
+        this.end();
+        return;
+      }
+      if (opcode === 0x9) {
+        if (!this.destroyed) {
+          try { this.rawSocket.write(buildWsFrame(0xA, payload)); } catch {}
+        }
+        continue;
+      }
+      if (opcode === 0xA) continue;
+
+      if (opcode === 0x0) {
+        if (!this.fragOpcode) { this.destroy(); return; }
+        this.fragChunks.push(payload);
+        this.fragBytes += payload.length;
+        if (this.fragBytes > MAX_WS_PAYLOAD) { this.destroy(); return; }
+        if (fin) {
+          const full = Buffer.concat(this.fragChunks, this.fragBytes);
+          this.fragOpcode = 0;
+          this.fragChunks = [];
+          this.fragBytes = 0;
+          this.emit('data', full.toString('utf8') + '\n');
+        }
+      } else if (opcode === 0x1 || opcode === 0x2) {
+        if (fin) {
+          this.emit('data', payload.toString('utf8') + '\n');
+        } else {
+          this.fragOpcode = opcode;
+          this.fragChunks = [payload];
+          this.fragBytes = payload.length;
+        }
+      }
+    }
+  }
+}
+
+const jsonReply = (res, code, obj) => {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+  res.end(body);
+};
+
+const httpServer = http.createServer(async (req, res) => {
+  try {
+    const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+    if (req.method === 'GET' && urlObj.pathname === '/health') {
+      const list = [...sessions.values()];
+      const busy = list.some((s) => ['working', 'needs_approval'].includes(s.status) || s.background.length > 0);
+      return jsonReply(res, 200, {
+        ok: true,
+        engine: 'v2',
+        version: VERSION,
+        busy,
+        activeSessions: list.filter((s) => s.status === 'working' || s.status === 'needs_approval').length,
+        totalSessions: list.length,
+        pid: process.pid,
+      });
+    }
+
+    const providedToken = extractHttpToken(req, urlObj);
+    if (!tokenMatches(providedToken)) {
+      return jsonReply(res, 401, { error: 'Unauthorized' });
+    }
+
+    if (req.method === 'GET' && urlObj.pathname === '/api/v2/sessions') {
+      return jsonReply(res, 200, { sessions: [...sessions.values()].map((s) => s.summary()) });
+    }
+    if (req.method === 'GET' && urlObj.pathname === '/api/v2/models') {
+      const refresh = urlObj.searchParams.get('refresh') === '1';
+      if (refresh || modelsCatalog.models.length === 0) await refreshAgyModels(refresh);
+      return jsonReply(res, 200, {
+        models: modelsCatalog.models,
+        efforts: modelsCatalog.efforts,
+        updatedAt: modelsCatalog.updatedAt,
+      });
+    }
+
+    const imgMatch = req.method === 'GET' && urlObj.pathname.match(/^(?:\/api\/v2)?\/images\/([^/]+)\/([^/]+)$/);
+    if (imgMatch) {
+      const sid = decodeURIComponent(imgMatch[1]);
+      const ref = decodeURIComponent(imgMatch[2]);
+      if (!/^[\w-]+$/.test(sid) || !IMAGE_REF.test(ref)) {
+        return jsonReply(res, 400, { error: 'Bad image ref' });
+      }
+      const file = path.join(imagesDir, sid, ref);
+      if (!fs.existsSync(file)) {
+        return jsonReply(res, 404, { error: 'Image not found' });
+      }
+      const buf = fs.readFileSync(file);
+      const ext = ref.split('.').pop();
+      res.writeHead(200, {
+        'content-type': IMAGE_MIME[ext] || 'application/octet-stream',
+        'content-length': buf.length,
+        'cache-control': 'private, max-age=86400',
+      });
+      res.end(buf);
+      return;
+    }
+
+    const diffMatch = req.method === 'GET' && urlObj.pathname.match(/^\/api\/v2\/sessions\/([^/]+)\/diff$/);
+    if (diffMatch) {
+      const sid = decodeURIComponent(diffMatch[1]);
+      const s = sessions.get(sid);
+      if (!s) return jsonReply(res, 404, { error: 'Unknown session' });
+      return jsonReply(res, 200, { sid: s.id, ...(await workingDiff(s.cwd)) });
+    }
+
+    return jsonReply(res, 404, { error: 'Not found' });
+  } catch (e) {
+    return jsonReply(res, 500, { error: String(e?.message ?? e) });
+  }
+});
+
+httpServer.on('upgrade', (req, socket, head) => {
+  const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+  if (urlObj.pathname !== '/ws' && urlObj.pathname !== '/') {
+    socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    return;
+  }
+  const providedToken = extractHttpToken(req, urlObj);
+  if (providedToken !== null && !tokenMatches(providedToken)) {
+    socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    return;
+  }
+  const key = req.headers['sec-websocket-key'];
+  if (!key) {
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    return;
+  }
+  const accept = createHash('sha1').update(key + WS_GUID).digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+    'Upgrade: websocket\r\n' +
+    'Connection: Upgrade\r\n' +
+    `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+  );
+  new Client(new WsSocketAdapter(socket, head), 'ws');
+});
+
+const server = net.createServer((socket) => {
+  let head = Buffer.alloc(0);
+  let routed = false;
+  const timeout = setTimeout(() => {
+    if (!routed) socket.destroy();
+  }, 10_000);
+  timeout.unref?.();
+
+  const route = () => {
+    if (routed) return;
+    const str = head.toString('latin1');
+    const trimmed = str.trimStart();
+    if (!trimmed.length && head.length < 16) return;
+    const isHttp = HTTP_START_RE.test(trimmed);
+    if (!isHttp && !trimmed.startsWith('{') && head.length < 4 && !str.includes('\n')) return;
+
+    routed = true;
+    clearTimeout(timeout);
+    socket.off('data', onData);
+    socket.pause();
+    socket.unshift(head);
+    if (isHttp) {
+      httpServer.emit('connection', socket);
+      socket.resume();
+    } else {
+      new Client(socket, 'tcp');
+      socket.resume();
+    }
+  };
+
+  const onData = (chunk) => {
+    head = head.length ? Buffer.concat([head, chunk]) : chunk;
+    route();
+  };
+  socket.on('data', onData);
+  socket.on('error', () => {});
+});
 server.on('error', (err) => {
   console.error(`ccm-bridge failed to listen on ${opts.host}:${opts.port}: ${err.message}`);
   try { if (Number(fs.readFileSync(pidFile, 'utf8')) === process.pid) fs.rmSync(pidFile); } catch {}
@@ -4425,6 +7102,7 @@ server.listen(opts.port, opts.host, () => {
   const pairUrl = `agymobile://pair?host=${encodeURIComponent(loopback ? '127.0.0.1' : address)}&port=${port}&token=${encodeURIComponent(token)}`;
   if (opts.showToken) console.log(`Token: ${token}\nPair link: ${pairUrl}`);
   else console.log('Run with --pair to connect the app, or --show-token to print the token.');
+  setTimeout(() => refreshAgyModels(false).catch(() => {}), 100).unref?.();
   if (opts.pair) {
     execFile('am', ['start', '-a', 'android.intent.action.VIEW', '-d', pairUrl], (err) => {
       if (err) console.log(`Could not open the app (${err.message}). Pair link:\n${pairUrl}`);
@@ -4446,3 +7124,4 @@ function shutdown() {
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+}

@@ -19,6 +19,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.Base64
 import java.util.TimeZone
+import java.util.UUID
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +51,12 @@ data class DiffState(
     val branch: String? = null,
 )
 
+data class SwarmBoardState(
+    val loading: Boolean = false,
+    val swarm: SwarmSummary? = null,
+    val messages: List<SwarmBoardMessage> = emptyList(),
+)
+
 /**
  * App-wide state backed by the bridge. Lives for the whole process (held by CcApp) so the
  * notification service and the UI share one connection. Call from the main thread.
@@ -73,6 +80,12 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
     val sessions: StateFlow<List<SessionSummary>> = _sessions.asStateFlow()
     private val _repos = MutableStateFlow<List<Repo>>(emptyList())
     val repos: StateFlow<List<Repo>> = _repos.asStateFlow()
+    private val _skills = MutableStateFlow<List<SkillInfo>>(emptyList())
+    val skills: StateFlow<List<SkillInfo>> = _skills.asStateFlow()
+    private val _models = MutableStateFlow<List<ModelInfo>>(loadCachedModels())
+    val models: StateFlow<List<ModelInfo>> = _models.asStateFlow()
+    private val _efforts = MutableStateFlow<List<EffortOption>>(loadCachedEfforts())
+    val efforts: StateFlow<List<EffortOption>> = _efforts.asStateFlow()
     private val _roots = MutableStateFlow<List<String>>(emptyList())
     /** The folders the bridge scans for repos (its --roots); new folders go in one of these. */
     val roots: StateFlow<List<String>> = _roots.asStateFlow()
@@ -82,6 +95,9 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
     private val _limits = MutableStateFlow<Limits?>(null)
     /** Plan limits as of Claude's last reply; null until the bridge has seen one. */
     val limits: StateFlow<Limits?> = _limits.asStateFlow()
+    private val _auth = MutableStateFlow<AuthStatus?>(null)
+    /** Live Google / API authentication and auto-renewal status pushed or fetched from the bridge. */
+    val auth: StateFlow<AuthStatus?> = _auth.asStateFlow()
     private val _usageTick = MutableStateFlow(0L)
     /** Bumped whenever token usage or plan limits change on the bridge. */
     val usageTick: StateFlow<Long> = _usageTick.asStateFlow()
@@ -91,6 +107,10 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
     val items: StateFlow<Map<String, List<Item>>> = _items.asStateFlow()
     private val _diffs = MutableStateFlow<Map<String, DiffState>>(emptyMap())
     val diffs: StateFlow<Map<String, DiffState>> = _diffs.asStateFlow()
+    private val _swarmBoards = MutableStateFlow<Map<String, SwarmBoardState>>(emptyMap())
+    val swarmBoards: StateFlow<Map<String, SwarmBoardState>> = _swarmBoards.asStateFlow()
+    private val _steps = MutableStateFlow<Map<String, List<StepItem>>>(emptyMap())
+    val steps: StateFlow<Map<String, List<StepItem>>> = _steps.asStateFlow()
     private val _errors = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val errors: SharedFlow<String> = _errors
 
@@ -104,6 +124,10 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
     private val termInputs = Channel<Pair<String, String>>(Channel.UNLIMITED)
 
     private val transcripts = HashMap<String, Transcript>()
+    private val lastSeqs = HashMap<String, Long>()
+    private val gapResyncing: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
+    private var activeConfig: BridgeConfig? = null
+    @Volatile private var bridgeCapabilities: Set<String> = emptySet()
     // Images are about a megabyte each; keep the recent ones so scrolling back doesn't refetch.
     private val imageCache = ByteLruCache(32 * 1024 * 1024)
     private val open = mutableSetOf<String>()
@@ -122,11 +146,17 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
             client.state.collect { state ->
                 when (state) {
                     is ConnState.Connected -> {
+                        val toResubscribe = open.toList()
                         send("sessions") // also sent unasked on connect; asking again can't hurt
+                        toResubscribe.forEach { subscribeSession(it) }
                         send("repos")
-                        open.forEach { send("subscribe", "sid" to it) }
+                        send("skills")
+                        send("models")
+                        send("auth")
                     }
                     is ConnState.Failed, ConnState.Idle -> {
+                        gapResyncing.clear()
+                        _auth.value = null
                         val pending = waiting.values.toList()
                         waiting.clear()
                         quietRefs.clear()
@@ -139,7 +169,10 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
     }
 
     fun connect() {
-        settings.config()?.let(client::connect)
+        settings.config()?.let { cfg ->
+            activeConfig = cfg
+            client.connect(cfg)
+        }
     }
 
     private var expectedPairing: Pair<Int, Long>? = null
@@ -169,17 +202,71 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
         cwd: String, prompt: String, mode: String, model: String?, effort: String?,
         attachments: List<PendingAttachment> = emptyList(),
         autoContinue: Boolean = settings.autoContinue,
+        swarm: Boolean = false,
+        skill: String? = null,
     ): String? {
         settings.lastRepo = cwd
         val reply = request(
             "start", "cwd" to cwd, "prompt" to prompt, "mode" to mode, "model" to model, "effort" to effort,
-            "autoContinue" to autoContinue.takeIf { it }, "attachments" to attachmentsJson(attachments),
+            "autoContinue" to autoContinue.takeIf { it }, "swarm" to swarm.takeIf { it },
+            "skill" to skill?.ifBlank { null },
+            "attachments" to attachmentsJson(attachments),
+            "clientMsgId" to UUID.randomUUID().toString(),
         )
         val session = reply?.obj("session") ?: return null
         val summary = json.decodeFromJsonElement(SessionSummary.serializer(), session)
         upsertSession(summary)
         open(summary.id)
         return summary.id
+    }
+
+    /** Discovers available skills for [cwd] / [sid] and updates [skills]. */
+    suspend fun loadSkills(cwd: String? = null, sid: String? = null): List<SkillInfo> {
+        val fields = buildList {
+            cwd?.takeIf { it.isNotBlank() }?.let { add("cwd" to it) }
+            sid?.takeIf { it.isNotBlank() }?.let { add("sid" to it) }
+        }
+        val reply = call("skills", quiet = true, *fields.toTypedArray()) ?: return _skills.value
+        val arr = reply.arr("skills") ?: return _skills.value
+        val parsed = runCatching { json.decodeFromJsonElement(ListSerializer(SkillInfo.serializer()), arr) }.getOrNull()
+            ?: return _skills.value
+        _skills.value = parsed
+        return parsed
+    }
+
+    /** Refreshes the available models & supported effort levels from the bridge CLI. */
+    suspend fun refreshModels(): Boolean {
+        val reply = call("models", quiet = true, "refresh" to true, timeoutMs = 30_000) ?: return false
+        if (reply.str("ev") != "models") return false
+        applyModelsEvent(reply)
+        return true
+    }
+
+    private fun loadCachedModels(): List<ModelInfo> {
+        val raw = settings.cachedModelsJson.takeIf { it.isNotBlank() } ?: return emptyList()
+        return runCatching { json.decodeFromString(ListSerializer(ModelInfo.serializer()), raw) }.getOrDefault(emptyList())
+    }
+
+    private fun loadCachedEfforts(): List<EffortOption> {
+        val raw = settings.cachedEffortsJson.takeIf { it.isNotBlank() } ?: return emptyList()
+        return runCatching { json.decodeFromString(ListSerializer(EffortOption.serializer()), raw) }.getOrDefault(emptyList())
+    }
+
+    private fun applyModelsEvent(ev: JsonObject) {
+        val parsedModels = ev.arr("models")?.let { arr ->
+            runCatching { json.decodeFromJsonElement(ListSerializer(ModelInfo.serializer()), arr) }.getOrNull()
+        }
+        val parsedEfforts = ev.arr("efforts")?.let { arr ->
+            runCatching { json.decodeFromJsonElement(ListSerializer(EffortOption.serializer()), arr) }.getOrNull()
+        }
+        if (parsedModels != null && parsedModels.isNotEmpty()) {
+            _models.value = parsedModels
+            settings.cachedModelsJson = json.encodeToString(ListSerializer(ModelInfo.serializer()), parsedModels)
+        }
+        if (parsedEfforts != null && parsedEfforts.isNotEmpty()) {
+            _efforts.value = parsedEfforts
+            settings.cachedEffortsJson = json.encodeToString(ListSerializer(EffortOption.serializer()), parsedEfforts)
+        }
     }
 
     /** Brings a Claude Code session started elsewhere into the bridge and returns its id (the same session id). */
@@ -192,10 +279,31 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
         return summary.id
     }
 
-    /** Creates a git repo folder named [name] (may be "a/b") under [root] and returns its path, or the bridge's error. */
-    suspend fun createFolder(root: String, name: String): Result<String> {
-        val reply = call("mkdir", quiet = true, "root" to root, "name" to name)
+    /** Lists subdirectories and files at [path] (defaults to the bridge's first root) for the folder browser. */
+    suspend fun listDir(path: String? = null, showHidden: Boolean = false): Result<DirListing> {
+        val reply = call("ls", quiet = true, "path" to path, "showHidden" to showHidden.takeIf { it })
             ?: return Result.failure(Exception("The bridge didn't answer."))
+        if (reply.str("ev") == "error") {
+            return Result.failure(Exception(reply.str("message") ?: "Couldn't open that folder."))
+        }
+        return Result.success(json.decodeFromJsonElement(DirListing.serializer(), reply))
+    }
+
+    /** Creates a folder named [name] under [root] (or inside [parent]); git repo init is opt-in via [git]. */
+    suspend fun createFolder(
+        root: String? = null,
+        name: String,
+        parent: String? = null,
+        git: Boolean = false,
+    ): Result<String> {
+        val reply = call(
+            "mkdir",
+            quiet = true,
+            "root" to root,
+            "name" to name,
+            "parent" to parent,
+            "git" to git.takeIf { it },
+        ) ?: return Result.failure(Exception("The bridge didn't answer."))
         val path = reply.str("created") ?: return Result.failure(Exception(reply.str("message") ?: "Couldn't create the folder."))
         settings.lastRepo = path
         return Result.success(path)
@@ -213,6 +321,14 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
     /** An image Claude looked at in session [sid], fetched from the bridge (see Transcript.imagesIn). */
     suspend fun image(sid: String, ref: String): ByteArray? {
         imageCache.get(ref)?.let { return it }
+        val cfg = activeConfig
+        if (cfg != null && bridgeCapabilities.contains("http_images")) {
+            val httpBytes = client.httpGetBytes(cfg, "/api/v2/images/$sid/$ref")
+            if (httpBytes != null && httpBytes.isNotEmpty()) {
+                imageCache.put(ref, httpBytes)
+                return httpBytes
+            }
+        }
         val reply = call("image", quiet = true, "sid" to sid, "image" to ref) ?: return null
         val data = reply.str("data") ?: return null
         val bytes = withContext(Dispatchers.Default) { Base64.getMimeDecoder().decode(data) }
@@ -267,21 +383,29 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
             return Result.failure(Exception(if (message?.startsWith("Unknown op") == true) OUTDATED_BRIDGE else message ?: "Couldn't check the AGY login."))
         }
         return runCatching { json.decodeFromJsonElement(AuthStatus.serializer(), reply.obj("auth")!!) }
+            .onSuccess { _auth.value = it }
     }
 
-    /** Sets the auth provider ("google", "hybrid", or "gemini"), optional API key, and optional daily API cap (USD) on the bridge. */
-    suspend fun setAuth(provider: String, apiKey: String? = null, dailyApiLimitUsd: Double? = null): Result<AuthStatus> {
+    /** Sets the auth provider ("google", "hybrid", or "gemini"), optional API key, daily API cap (USD), and auto-renewal flag. */
+    suspend fun setAuth(
+        provider: String,
+        apiKey: String? = null,
+        dailyApiLimitUsd: Double? = null,
+        autoRenew: Boolean? = null,
+    ): Result<AuthStatus> {
         val reply = call(
             "set_auth",
             quiet = true,
             "provider" to provider,
             "apiKey" to apiKey,
             "dailyApiLimitUsd" to dailyApiLimitUsd,
+            "autoRenew" to autoRenew,
         ) ?: return Result.failure(Exception("The bridge didn't answer."))
         if (reply.str("ev") == "error") {
             return Result.failure(Exception(reply.str("message") ?: "Failed to update authentication."))
         }
         val status = runCatching { json.decodeFromJsonElement(AuthStatus.serializer(), reply.obj("auth")!!) }
+        status.getOrNull()?.let { _auth.value = it }
         if (status.isSuccess) {
             if (!apiKey.isNullOrBlank()) settings.geminiApiKey = apiKey
             if (dailyApiLimitUsd != null) {
@@ -289,6 +413,88 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
             }
         }
         return status
+    }
+
+    /** Toggles automatic Google OAuth token renewal on the bridge. */
+    suspend fun setAutoRenew(enabled: Boolean): Result<AuthStatus> {
+        val reply = call("set_auth", quiet = true, "autoRenew" to enabled)
+            ?: return Result.failure(Exception("The bridge didn't answer."))
+        if (reply.str("ev") == "error") {
+            return Result.failure(Exception(reply.str("message") ?: "Failed to update auto-renewal setting."))
+        }
+        return runCatching { json.decodeFromJsonElement(AuthStatus.serializer(), reply.obj("auth")!!) }
+            .onSuccess { _auth.value = it }
+    }
+
+    /** Forces an immediate Google OAuth token renewal on the bridge. */
+    suspend fun renewAuth(): Result<AuthStatus> {
+        val reply = call("renew_auth", quiet = true, timeoutMs = 30_000)
+            ?: return Result.failure(Exception("The bridge didn't answer."))
+        if (reply.str("ev") == "error") {
+            val message = reply.str("message")
+            return Result.failure(Exception(if (message?.startsWith("Unknown op") == true) OUTDATED_BRIDGE else message ?: "Failed to renew Google login."))
+        }
+        val parsed = reply.obj("auth")?.let {
+            runCatching { json.decodeFromJsonElement(AuthStatus.serializer(), it) }.getOrNull()
+        }
+        if (parsed != null) _auth.value = parsed
+        if (reply.bool("ok") == false) {
+            return Result.failure(Exception(reply.str("error") ?: parsed?.renewalError ?: "Google login renewal failed."))
+        }
+        return parsed?.let { Result.success(it) } ?: Result.failure(Exception("Bad auth reply"))
+    }
+
+    /** Outbound proxy configuration stored on the bridge. */
+    suspend fun proxyConfig(): Result<ProxyConfig> {
+        val reply = call("proxy", quiet = true) ?: return Result.failure(Exception("The bridge didn't answer."))
+        if (reply.str("ev") == "error") {
+            val message = reply.str("message")
+            return Result.failure(Exception(if (message?.startsWith("Unknown op") == true) OUTDATED_BRIDGE else message ?: "Couldn't load proxy settings."))
+        }
+        val parsed = runCatching { json.decodeFromJsonElement(ProxyConfig.serializer(), reply.obj("proxy")!!) }
+        parsed.getOrNull()?.let { cfg ->
+            settings.proxyMode = cfg.mode
+            if (cfg.url.isNotBlank()) settings.proxyUrl = cfg.url
+            settings.noProxy = cfg.noProxy
+        }
+        return parsed
+    }
+
+    /** Updates outbound proxy mode ("auto", "http", or "direct"), URL, and NO_PROXY bypass hosts on the bridge. */
+    suspend fun setProxy(mode: String, url: String = "", noProxy: String = ""): Result<ProxyConfig> {
+        val reply = call(
+            "set_proxy",
+            quiet = true,
+            "mode" to mode,
+            "url" to url,
+            "noProxy" to noProxy,
+        ) ?: return Result.failure(Exception("The bridge didn't answer."))
+        if (reply.str("ev") == "error") {
+            val message = reply.str("message")
+            return Result.failure(Exception(if (message?.startsWith("Unknown op") == true) OUTDATED_BRIDGE else message ?: "Failed to update proxy settings."))
+        }
+        val parsed = runCatching { json.decodeFromJsonElement(ProxyConfig.serializer(), reply.obj("proxy")!!) }
+        parsed.getOrNull()?.let { cfg ->
+            settings.proxyMode = cfg.mode
+            if (cfg.url.isNotBlank()) settings.proxyUrl = cfg.url
+            settings.noProxy = cfg.noProxy
+        }
+        return parsed
+    }
+
+    /** Tests connectivity and latency through the selected proxy mode/URL from the bridge. */
+    suspend fun testProxy(mode: String, url: String = ""): Result<ProxyTestResult> {
+        val reply = call(
+            "test_proxy",
+            quiet = true,
+            "mode" to mode,
+            "url" to url,
+        ) ?: return Result.failure(Exception("The bridge didn't answer."))
+        if (reply.str("ev") == "error") {
+            val message = reply.str("message")
+            return Result.failure(Exception(if (message?.startsWith("Unknown op") == true) OUTDATED_BRIDGE else message ?: "Failed to test proxy."))
+        }
+        return runCatching { json.decodeFromJsonElement(ProxyTestResult.serializer(), reply.obj("result")!!) }
     }
 
     fun termInput(id: String, base64: String) { termInputs.trySend(id to base64) }
@@ -307,18 +513,57 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
 
     fun refreshClaudeSessions() = fire("claude_sessions")
 
+    private suspend fun subscribeSession(sid: String) {
+        val after = if (transcripts.containsKey(sid)) lastSeqs[sid]?.takeIf { it > 0L } else null
+        send("subscribe", "sid" to sid, "afterSeq" to after)
+    }
+
     fun open(sid: String) {
-        if (open.add(sid)) scope.launch { send("subscribe", "sid" to sid) }
+        if (open.add(sid)) scope.launch { subscribeSession(sid) }
     }
 
     fun close(sid: String) {
+        gapResyncing.remove(sid)
         if (open.remove(sid)) scope.launch { send("unsubscribe", "sid" to sid) }
     }
 
     fun draftAttachments(key: String): SnapshotStateList<PendingAttachment> = draftAttachments.getOrPut(key) { mutableStateListOf() }
 
-    fun sendMessage(sid: String, text: String, attachments: List<PendingAttachment> = emptyList()) =
-        fire("send", "sid" to sid, "text" to text, "attachments" to attachmentsJson(attachments))
+    fun sendMessage(
+        sid: String,
+        text: String,
+        attachments: List<PendingAttachment> = emptyList(),
+        swarm: Boolean = false,
+        skill: String? = null,
+    ) =
+        fire(
+            "send",
+            "sid" to sid,
+            "text" to text,
+            "swarm" to swarm.takeIf { it },
+            "skill" to skill?.ifBlank { null },
+            "attachments" to attachmentsJson(attachments),
+            "clientMsgId" to UUID.randomUUID().toString(),
+        )
+
+    fun loadSwarmBoard(sid: String) {
+        _swarmBoards.update { it + (sid to (it[sid] ?: SwarmBoardState()).copy(loading = true)) }
+        scope.launch {
+            val reply = call("swarm_board", quiet = true, "sid" to sid)
+            val swarm = reply?.obj("swarm")?.let { json.decodeFromJsonElement(SwarmSummary.serializer(), it) }
+            val messages = reply?.arr("messages")?.let {
+                json.decodeFromJsonElement(ListSerializer(SwarmBoardMessage.serializer()), it)
+            }.orEmpty()
+            _swarmBoards.update { map ->
+                val cur = map[sid]
+                map + (sid to SwarmBoardState(
+                    loading = false,
+                    swarm = swarm ?: cur?.swarm,
+                    messages = if (reply != null) messages else cur?.messages.orEmpty(),
+                ))
+            }
+        }
+    }
     fun setAutoContinue(sid: String, on: Boolean) = fire("auto_continue", "sid" to sid, "on" to on)
     fun reportError(message: String) { _errors.tryEmit(message) }
     fun interrupt(sid: String) = fire("interrupt", "sid" to sid)
@@ -327,6 +572,8 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
     fun setModel(sid: String, model: String) = fire("model", "sid" to sid, "model" to model.ifBlank { null })
     /** Changes effort from the next turn; blank goes back to the model's default. */
     fun setEffort(sid: String, effort: String) = fire("effort", "sid" to sid, "effort" to effort.ifBlank { null })
+    /** Pins [skill] for the session from the next turn; blank clears back to Auto. */
+    fun setSkill(sid: String, skill: String) = fire("skill", "sid" to sid, "skill" to skill.ifBlank { null })
     fun stop(sid: String) = fire("stop", "sid" to sid)
     fun archive(sid: String) = fire("archive", "sid" to sid)
     fun refreshRepos() = fire("repos")
@@ -383,7 +630,7 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
      * Sends [op] and waits for the reply with its ref, or an error event with it. Unless [quiet],
      * errors also go to [errors]; a quiet caller shows them itself.
      */
-    private suspend fun call(op: String, quiet: Boolean, vararg fields: Pair<String, Any?>): JsonObject? {
+    private suspend fun call(op: String, quiet: Boolean, vararg fields: Pair<String, Any?>, timeoutMs: Long = 20_000): JsonObject? {
         val ref = nextRef++
         val deferred = CompletableDeferred<JsonObject?>()
         waiting[ref] = deferred
@@ -394,7 +641,7 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
             _errors.tryEmit("Not connected to the bridge.")
             return null
         }
-        return withTimeoutOrNull(20_000) { deferred.await() }.also { waiting.remove(ref); quietRefs -= ref }
+        return withTimeoutOrNull(timeoutMs) { deferred.await() }.also { waiting.remove(ref); quietRefs -= ref }
     }
 
     private fun attachmentsJson(list: List<PendingAttachment>): JsonArray? = list.takeIf { it.isNotEmpty() }?.let {
@@ -406,6 +653,7 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
         when (ev.str("ev")) {
             "hello" -> {
                 _roots.value = ev.arr("roots").orEmpty().mapNotNull { (it as? JsonPrimitive)?.content }
+                bridgeCapabilities = ev.arr("capabilities").orEmpty().mapNotNull { (it as? JsonPrimitive)?.content }.toSet()
             }
             "sessions" -> _sessions.value = json.decodeFromJsonElement(ListSerializer(SessionSummary.serializer()), ev["sessions"]!!)
                 .sortedByDescending { it.updatedAt }
@@ -418,7 +666,19 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
                 _sessions.update { list -> list.filterNot { it.id == sid } }
                 _approvals.update { list -> list.filterNot { it.sid == sid } }
                 transcripts.remove(sid)
+                lastSeqs.remove(sid)
+                gapResyncing.remove(sid)
                 _items.update { it - sid }
+                _steps.update { it - sid }
+                _swarmBoards.update { it - sid }
+            }
+            "swarm_board" -> {
+                val sid = ev.str("sid") ?: return
+                val swarm = ev.obj("swarm")?.let { json.decodeFromJsonElement(SwarmSummary.serializer(), it) }
+                val messages = ev.arr("messages")?.let {
+                    json.decodeFromJsonElement(ListSerializer(SwarmBoardMessage.serializer()), it)
+                }.orEmpty()
+                _swarmBoards.update { map -> map + (sid to SwarmBoardState(loading = false, swarm = swarm, messages = messages)) }
             }
             "claude_sessions" -> _claudeSessions.value =
                 json.decodeFromJsonElement(ListSerializer(ClaudeSession.serializer()), ev["sessions"]!!)
@@ -428,20 +688,86 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
                 _limits.value = json.decodeFromJsonElement(Limits.serializer(), it)
                 _usageTick.value = System.currentTimeMillis()
             }
+            "auth" -> ev.obj("auth")?.let {
+                runCatching { json.decodeFromJsonElement(AuthStatus.serializer(), it) }.getOrNull()?.let { a -> _auth.value = a }
+            }
             "usage_tick" -> {
                 _usageTick.value = System.currentTimeMillis()
             }
             "repos" -> _repos.value = json.decodeFromJsonElement(ListSerializer(Repo.serializer()), ev["repos"]!!)
+            "models" -> applyModelsEvent(ev)
+            "skills" -> ev.arr("skills")?.let {
+                _skills.value = json.decodeFromJsonElement(ListSerializer(SkillInfo.serializer()), it)
+            }
             "history" -> {
                 val sid = ev.str("sid") ?: return
+                gapResyncing.remove(sid)
                 val transcript = Transcript(sid, titleOf(sid))
-                transcript.applyAll(ev.arr("events").orEmpty().mapNotNull { it as? JsonObject })
+                val rawEvents = ev.arr("events").orEmpty().mapNotNull { it as? JsonObject }
+                transcript.applyAll(rawEvents.map(::unwrapEventPayload))
                 transcripts[sid] = transcript
+                val maxItemSeq = rawEvents.mapNotNull { it.num("seq")?.toLong() }.maxOrNull() ?: 0L
+                lastSeqs[sid] = ev.num("lastSeq")?.toLong()
+                    ?: ev.num("toSeq")?.toLong()
+                    ?: ev.num("seq")?.toLong()
+                    ?: maxItemSeq
                 _items.update { it + (sid to transcript.snapshot()) }
+                _steps.update { it + (sid to transcript.currentSteps()) }
+                ev.obj("session")?.let { upsertSession(json.decodeFromJsonElement(SessionSummary.serializer(), it)) }
+            }
+            "events_delta" -> {
+                val sid = ev.str("sid") ?: return
+                gapResyncing.remove(sid)
+                val curSeq = lastSeqs[sid] ?: 0L
+                val transcript = transcripts.getOrPut(sid) { Transcript(sid, titleOf(sid)) }
+                val rawFresh = ev.arr("events").orEmpty().mapNotNull { it as? JsonObject }.filter { item ->
+                    val s = item.num("seq")?.toLong()
+                    s == null || s > curSeq
+                }
+                var highestSeq = curSeq
+                var bumpUsage = false
+                for (item in rawFresh) {
+                    val itemSeq = item.num("seq")?.toLong()
+                    if (itemSeq != null && itemSeq > highestSeq) highestSeq = itemSeq
+                    val payload = unwrapEventPayload(item)
+                    transcript.apply(payload)
+                    if (payload.str("type") == "control_cancel_request") {
+                        _approvals.update { list -> list.filterNot { it.requestId == payload.str("request_id") } }
+                    }
+                    if (payload.str("type") == "result" || payload.obj("message")?.obj("usage") != null) {
+                        bumpUsage = true
+                    }
+                }
+                if (rawFresh.isNotEmpty()) {
+                    if (bumpUsage) _usageTick.value = System.currentTimeMillis()
+                    _items.update { it + (sid to transcript.snapshot()) }
+                    _steps.update { it + (sid to transcript.currentSteps()) }
+                }
+                val newLastSeq = ev.num("lastSeq")?.toLong()
+                    ?: ev.num("toSeq")?.toLong()
+                    ?: ev.num("seq")?.toLong()
+                    ?: highestSeq
+                val effectiveLastSeq = maxOf(highestSeq, newLastSeq)
+                if (effectiveLastSeq > curSeq) {
+                    lastSeqs[sid] = effectiveLastSeq
+                }
+                ev.obj("session")?.let { upsertSession(json.decodeFromJsonElement(SessionSummary.serializer(), it)) }
             }
             "cli" -> {
                 val sid = ev.str("sid") ?: return
                 val transcript = transcripts[sid] ?: return
+                val seq = ev.num("seq")?.toLong()
+                if (seq != null) {
+                    val prev = lastSeqs[sid] ?: 0L
+                    if (seq <= prev) return
+                    if (prev > 0L && seq > prev + 1L) {
+                        if (sid in open && gapResyncing.add(sid)) {
+                            scope.launch { subscribeSession(sid) }
+                        }
+                        return
+                    }
+                    lastSeqs[sid] = seq
+                }
                 val msg = ev.obj("msg") ?: return
                 transcript.apply(msg)
                 if (msg.str("type") == "control_cancel_request") {
@@ -451,6 +777,7 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
                     _usageTick.value = System.currentTimeMillis()
                 }
                 _items.update { it + (sid to transcript.snapshot()) }
+                _steps.update { it + (sid to transcript.currentSteps()) }
             }
             "approval" -> {
                 val sid = ev.str("sid") ?: return
@@ -468,6 +795,9 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
         }
         if (ref != null) waiting.remove(ref)?.complete(ev)
     }
+
+    private fun unwrapEventPayload(item: JsonObject): JsonObject =
+        if (item.str("type") == null) (item.obj("msg") ?: item) else item
 
     private fun upsertSession(s: SessionSummary) = _sessions.update { list ->
         (list.filterNot { it.id == s.id } + s).sortedByDescending { it.updatedAt }

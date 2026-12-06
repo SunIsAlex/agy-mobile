@@ -2,7 +2,7 @@
 //
 // AGY's built-in catalog omits Gemini 4 Hydrogen (and only lists Gemini 4 Carbon on some ADC tiers).
 // Serving /v1beta/models from 127.0.0.1 and pointing AGY at it with AGY_LLM_GATEWAY_URL (plus
-// GOOGLE_GEMINI_BASE_URL when routing to the Gemini API) lets AGY resolve and run Hydrogen, Carbon,
+// GOOGLE_GEMINI_BASE_URL when routing to the Gemini API) lets AGY resolve and run Hydrogen, Neon, Carbon,
 // and standard Gemini models seamlessly, mapping -(low|medium|high) variants to the upstream base
 // model with generationConfig.thinkingConfig.thinkingLevel.
 import dns from 'node:dns';
@@ -22,6 +22,13 @@ export const HYDROGEN_MODELS = [
   'gemini-4-hydrogen-low',
   'gemini-4-hydrogen-medium',
   'gemini-4-hydrogen-high',
+];
+
+export const NEON_MODELS = [
+  'gemini-4-neon',
+  'gemini-4-neon-low',
+  'gemini-4-neon-medium',
+  'gemini-4-neon-high',
 ];
 
 const EXTRA_GEMINI_MODELS = [
@@ -45,6 +52,7 @@ const EXTRA_GEMINI_MODELS = [
 export const GATEWAY_MODELS = [
   ...CARBON_MODELS,
   ...HYDROGEN_MODELS,
+  ...NEON_MODELS,
   ...EXTRA_GEMINI_MODELS,
 ];
 
@@ -55,6 +63,7 @@ function display(id) {
   const names = {
     'gemini-4-carbon': 'Gemini 4 Carbon',
     'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+    'gemini-4-neon': 'Gemini 4 Neon',
     'gemini-4-argon': 'Gemini 4 Argon',
     'gemini-3.8-flash': 'Gemini 3.8 Flash',
     'gemini-3.7-flash': 'Gemini 3.7 Flash',

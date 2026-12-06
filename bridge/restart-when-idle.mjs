@@ -23,18 +23,36 @@ const state = i >= 0 ? path.resolve(cwd, args[i + 1]) : path.join(env.XDG_STATE_
 
 const log = fs.openSync(path.join(state, 'bridge.log'), 'a');
 const say = (m) => fs.writeSync(log, `[restart ${new Date().toISOString()}] ${m}\n`);
-const busy = () => fs.readdirSync(path.join(state, 'sessions')).filter((f) => f.endsWith('.json')).some((f) => {
+const portArgIdx = args.indexOf('--port');
+const bridgePort = portArgIdx >= 0 ? Number(args[portArgIdx + 1]) : 8765;
+const busyLegacyFiles = () => {
   try {
-    const meta = JSON.parse(fs.readFileSync(path.join(state, 'sessions', f), 'utf8'));
-    return ['working', 'needs_approval'].includes(meta.status) || meta.background?.length > 0;
+    return fs.readdirSync(path.join(state, 'sessions')).filter((f) => f.endsWith('.json')).some((f) => {
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(state, 'sessions', f), 'utf8'));
+        return ['working', 'needs_approval'].includes(meta.status) || meta.background?.length > 0;
+      } catch { return false; }
+    });
   } catch { return false; }
-});
+};
+const busy = async () => {
+  if (bridgePort > 0) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${bridgePort}/health`, { signal: AbortSignal.timeout(1200) });
+      if (res.ok) {
+        const data = await res.json();
+        return Boolean(data.busy);
+      }
+    } catch {}
+  }
+  return busyLegacyFiles();
+};
 const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 if (!now) {
   await sleep(5000);
-  while (busy()) await sleep(3000);
+  while (await busy()) await sleep(3000);
 }
 say(now ? `restarting bridge ${pid} now` : `all tasks idle, no background work; stopping bridge ${pid}`);
 process.kill(pid, 'SIGTERM');

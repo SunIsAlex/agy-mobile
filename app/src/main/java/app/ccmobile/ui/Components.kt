@@ -3,6 +3,7 @@ package app.ccmobile.ui
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -12,18 +13,28 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,7 +48,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.ccmobile.R
 import app.ccmobile.data.ConnState
+import app.ccmobile.data.EffortOption
+import app.ccmobile.data.ModelInfo
+import app.ccmobile.data.SkillInfo
+import app.ccmobile.data.UsageText
+import java.util.Locale
 
 @Composable
 fun CcIcon(@DrawableRes res: Int, tint: Color = C.Text, size: Dp = 20.dp, contentDescription: String? = null) {
@@ -71,10 +88,18 @@ fun SecondaryButton(text: String, onClick: () -> Unit, modifier: Modifier = Modi
 
 /** A small rounded chip button, as in the composer row. */
 @Composable
-fun Chip(text: String, onClick: () -> Unit, @DrawableRes icon: Int? = null, warn: Boolean = false, on: Boolean = false) {
+fun Chip(
+    text: String,
+    onClick: () -> Unit,
+    @DrawableRes icon: Int? = null,
+    warn: Boolean = false,
+    on: Boolean = false,
+    maxWidth: Dp = Dp.Unspecified,
+) {
     val fg = if (warn) C.Red else if (on) C.ClayText else C.TextSoft
     Row(
         Modifier
+            .then(if (maxWidth != Dp.Unspecified) Modifier.widthIn(max = maxWidth) else Modifier)
             .height(36.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(if (warn) C.DelBg else if (on) C.ClayBg else C.Surface2)
@@ -84,8 +109,154 @@ fun Chip(text: String, onClick: () -> Unit, @DrawableRes icon: Int? = null, warn
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         icon?.let { CcIcon(it, fg, 14.dp) }
-        Text(text, color = fg, fontSize = 13.sp, maxLines = 1)
+        Text(text, color = fg, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
+}
+
+/** Modal picker for pinning or clearing an AGY skill (e.g. science-explainer-video). */
+@Composable
+fun SkillPickerDialog(
+    skills: List<SkillInfo>,
+    selected: String?,
+    loading: Boolean = false,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val needle = query.trim().lowercase()
+    val filtered = remember(skills, needle) {
+        if (needle.isEmpty()) skills
+        else skills.filter {
+            it.name.lowercase().contains(needle) || it.description.lowercase().contains(needle)
+        }
+    }
+    val sections = remember(filtered) {
+        listOf(
+            "Workspace" to filtered.filter { it.scope == "workspace" },
+            "Personal" to filtered.filter { it.scope == "global" },
+            "Built-in" to filtered.filter { it.scope == "builtin" },
+        ).filter { it.second.isNotEmpty() }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Select Skill")
+                Text(
+                    "Pin a skill for this session (overrides auto-selection).",
+                    color = C.Muted,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (skills.size > 4) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = { Text("Filter skills…") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val autoSelected = selected.isNullOrBlank()
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (autoSelected) C.ClayBg else C.Surface2)
+                            .border(1.dp, if (autoSelected) C.Clay else C.Border, RoundedCornerShape(10.dp))
+                            .clickable(role = Role.Button) { onSelect("") }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "Auto (let AGY decide)",
+                                color = if (autoSelected) C.ClayText else C.Text,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                "Do not force a specific skill.",
+                                color = C.Muted,
+                                fontSize = 12.sp,
+                            )
+                        }
+                        if (autoSelected) CcIcon(R.drawable.ic_check, C.ClayText, 16.dp)
+                    }
+                    if (loading && skills.isEmpty()) {
+                        Text("Loading skills…", color = C.Muted, fontSize = 13.sp, modifier = Modifier.padding(vertical = 8.dp))
+                    } else if (sections.isEmpty()) {
+                        Text(
+                            if (needle.isNotEmpty()) "No matching skills." else "No skills found.",
+                            color = C.Muted,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(vertical = 8.dp),
+                        )
+                    } else {
+                        sections.forEach { (heading, group) ->
+                            Text(
+                                heading,
+                                color = C.Muted,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+                            )
+                            group.forEach { skill ->
+                                val isSel = selected == skill.name
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (isSel) C.ClayBg else C.Surface)
+                                        .border(1.dp, if (isSel) C.Clay else C.Border, RoundedCornerShape(10.dp))
+                                        .clickable(role = Role.Button) { onSelect(skill.name) }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            skill.name,
+                                            color = if (isSel) C.ClayText else C.Text,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (skill.description.isNotBlank()) {
+                                            Text(
+                                                skill.description,
+                                                color = C.Muted,
+                                                fontSize = 12.sp,
+                                                lineHeight = 16.sp,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    if (isSel) CcIcon(R.drawable.ic_check, C.ClayText, 16.dp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
 }
 
 /** Segmented control: mutually exclusive options, wrapping cleanly into rows when there are more than 4. */
@@ -236,29 +407,58 @@ fun modeDescription(mode: String): String = when (mode) {
     YOLO -> "YOLO mode: AGY runs commands and edits files without asking (--dangerously-skip-permissions)."
     else -> "AGY asks before editing files or running commands."
 }
-val effortLabels = listOf("" to "Default", "low" to "Low", "medium" to "Medium", "high" to "High")
+/**
+ * Returns the effort levels available for [modelId] from [catalog].
+ * Blank or uncataloged models use [globalEfforts]; cataloged fixed-effort models return an empty list.
+ */
+fun effortsForModel(
+    modelId: String?,
+    catalog: List<ModelInfo>,
+    globalEfforts: List<EffortOption>,
+): List<EffortOption> {
+    val clean = modelId?.trim().orEmpty()
+    if (clean.isEmpty()) return globalEfforts
+    val entry = UsageText.findModel(clean, catalog)
+    return entry?.efforts ?: globalEfforts
+}
 
-fun effortLabel(effort: String?): String = effortLabels.firstOrNull { it.first == effort.orEmpty() }?.second ?: effort.orEmpty()
+fun effortLabel(effort: String?, efforts: List<EffortOption> = emptyList()): String {
+    val clean = effort?.trim().orEmpty()
+    if (clean.isEmpty()) return "Default"
+    efforts.firstOrNull { it.id.equals(clean, ignoreCase = true) }?.let {
+        if (it.label.isNotBlank()) return it.label
+    }
+    val lower = clean.lowercase(Locale.US)
+    if (lower == "xhigh") return "XHigh"
+    return lower.split('-', '_')
+        .filter { it.isNotEmpty() }
+        .joinToString(" ") { part -> part.replaceFirstChar { it.uppercase(Locale.US) } }
+}
 
-fun effortDescription(effort: String): String = when (effort) {
+fun effortDescription(effort: String): String = when (effort.lowercase(Locale.US)) {
+    "none", "off" -> "Disables extended reasoning when supported."
+    "minimal", "min" -> "Very brief reasoning for simple lookups."
     "low" -> "Quick answers with little thinking. Fastest, and lightest on your limits."
     "medium" -> "Balanced thinking. A good fit for routine tasks and edits."
     "high" -> "Deep thinking before acting, for complex bugs and architecture."
-    else -> "Uses the model's own default."
+    "xhigh", "very-high", "extra-high" -> "Maximum extended reasoning before acting on the hardest tasks."
+    "max" -> "Highest available reasoning effort for this model."
+    "" -> "Uses the model's own default."
+    else -> ""
 }
-val modelLabels = listOf(
-    "" to "Default",
-    "gemini-4-hydrogen" to "4 Hydrogen",
-    "gemini-4-carbon" to "Carbon",
-    "gemini-4-argon" to "Argon",
-    "gemini-3.8-flash" to "Flash",
-    "claude-opus-5-5" to "Opus",
-    "claude-sonnet-5-5" to "Sonnet",
-    "gpt-oss-120b" to "GPT-OSS",
-)
 
-fun modelLabel(model: String?): String {
-    val base = model.orEmpty().replace(Regex("-(low|medium|high)$"), "")
-    return modelLabels.firstOrNull { it.first == base }?.second ?: model.orEmpty()
+fun modelLabel(model: String?, catalog: List<ModelInfo> = emptyList()): String {
+    val clean = model?.trim().orEmpty()
+    if (clean.isEmpty()) return "Default"
+    UsageText.findModel(clean, catalog)?.let { entry ->
+        return entry.shortLabel.ifBlank { entry.label.ifBlank { entry.id } }
+    }
+    val full = UsageText.modelName(clean, catalog)
+    return when {
+        full.startsWith("Gemini ") && full.length > "Gemini ".length -> full.removePrefix("Gemini ")
+        full.startsWith("Claude ") && full.length > "Claude ".length -> full.removePrefix("Claude ")
+        full.startsWith("Orchestrator ") -> "Orch " + full.removePrefix("Orchestrator ")
+        else -> full
+    }
 }
 

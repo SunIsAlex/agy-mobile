@@ -1,21 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { startCarbonGateway, CARBON_MODELS, HYDROGEN_MODELS, GATEWAY_MODELS } from '../carbon-gateway.mjs';
+import { startCarbonGateway, CARBON_MODELS, HYDROGEN_MODELS, NEON_MODELS, GATEWAY_MODELS } from '../carbon-gateway.mjs';
 
-test('carbon gateway advertises Hydrogen and Carbon to AGY and needs a key to generate', async () => {
+test('carbon gateway advertises Hydrogen, Neon and Carbon to AGY and needs a key to generate', async () => {
   const gateway = await startCarbonGateway({ getApiKey: () => null });
   try {
     const models = await (await fetch(`${gateway.url}/v1beta/models?pageSize=1000`)).json();
     assert.deepEqual(models.models.map((m) => m.name), GATEWAY_MODELS.map((id) => `models/${id}`));
-    for (const id of [...CARBON_MODELS, ...HYDROGEN_MODELS]) {
+    for (const id of [...CARBON_MODELS, ...HYDROGEN_MODELS, ...NEON_MODELS]) {
       assert.ok(models.models.some((m) => m.name === `models/${id}`), `missing ${id}`);
     }
     const carbonEntry = models.models.find((m) => m.name === 'models/gemini-4-carbon');
     const hydrogenEntry = models.models.find((m) => m.name === 'models/gemini-4-hydrogen');
+    const neonEntry = models.models.find((m) => m.name === 'models/gemini-4-neon');
     const hydrogenLowEntry = models.models.find((m) => m.name === 'models/gemini-4-hydrogen-low');
     assert.equal(carbonEntry.displayName, 'Gemini 4 Carbon');
     assert.equal(hydrogenEntry.displayName, 'Gemini 4 Hydrogen');
+    assert.equal(neonEntry.displayName, 'Gemini 4 Neon');
     assert.equal(hydrogenLowEntry.displayName, 'Gemini 4 Hydrogen (low)');
     assert.ok(hydrogenEntry.supportedGenerationMethods.includes('streamGenerateContent'));
 
@@ -25,6 +27,7 @@ test('carbon gateway advertises Hydrogen and Carbon to AGY and needs a key to ge
     const openai = await (await fetch(`${gateway.url}/v1/models`)).json();
     assert.ok(openai.data.some((m) => m.id === 'gemini-4-carbon'));
     assert.ok(openai.data.some((m) => m.id === 'gemini-4-hydrogen'));
+    assert.ok(openai.data.some((m) => m.id === 'gemini-4-neon'));
     assert.ok(openai.data.some((m) => m.id === 'gemini-4-hydrogen-high'));
 
     const generation = await fetch(`${gateway.url}/v1beta/models/gemini-4-hydrogen-high:generateContent`, {
@@ -87,6 +90,17 @@ test('carbon gateway rewrites thinkingLevel (stripping thinkingBudget) for Hydro
     assert.deepEqual(await okRes.json(), { ok: true });
     assert.equal(received[1].url, '/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse&key=AIzaMockKey');
     assert.equal(received[1].body.generationConfig.thinkingConfig.thinkingLevel, 'high');
+
+    // 2b. Neon high variant
+    const neonRes = await fetch(`${gateway.url}/v1beta/models/gemini-4-neon-high:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
+    });
+    assert.equal(neonRes.status, 200);
+    assert.deepEqual(await neonRes.json(), { ok: true });
+    assert.equal(received[2].url, '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse&key=AIzaMockKey');
+    assert.equal(received[2].body.generationConfig.thinkingConfig.thinkingLevel, 'high');
 
     // 3. Mid-stream socket drop after headers sent must abort downstream cleanly, not throw ERR_HTTP_HEADERS_SENT
     await assert.rejects(async () => {

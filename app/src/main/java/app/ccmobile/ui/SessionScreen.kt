@@ -4,11 +4,14 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -45,6 +49,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -60,6 +65,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -67,12 +73,19 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.ccmobile.R
 import app.ccmobile.data.Approval
 import app.ccmobile.data.AssistantItem
+import app.ccmobile.data.EffortOption
 import app.ccmobile.data.Item
+import app.ccmobile.data.ModelInfo
 import app.ccmobile.data.NoteItem
 import app.ccmobile.data.PendingAttachment
 import app.ccmobile.data.PermissionItem
 import app.ccmobile.data.Repository
 import app.ccmobile.data.SessionSummary
+import app.ccmobile.data.StepItem
+import app.ccmobile.data.StepsText
+import app.ccmobile.data.SwarmBoardMessage
+import app.ccmobile.data.SwarmMemberSummary
+import app.ccmobile.data.SwarmSummary
 import app.ccmobile.data.ToolItem
 import app.ccmobile.data.ToolState
 import app.ccmobile.data.TurnEndItem
@@ -90,12 +103,49 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
     val allItems by repository.items.collectAsStateWithLifecycle()
     val approvals by repository.approvals.collectAsStateWithLifecycle()
     val limits by repository.limits.collectAsStateWithLifecycle()
+    val swarmBoards by repository.swarmBoards.collectAsStateWithLifecycle()
+    val transcriptStepsMap by repository.steps.collectAsStateWithLifecycle()
+    val skills by repository.skills.collectAsStateWithLifecycle()
+    val models by repository.models.collectAsStateWithLifecycle()
+    val efforts by repository.efforts.collectAsStateWithLifecycle()
     val session = sessions.firstOrNull { it.id == sid }
+    val sessionModelEfforts = remember(session?.model, models, efforts) { effortsForModel(session?.model, models, efforts) }
+    fun selectSessionModel(picked: String) {
+        repository.setModel(sid, picked)
+        val nextEffs = effortsForModel(picked, models, efforts)
+        if (!session?.effort.isNullOrBlank() && nextEffs.none { it.id.equals(session?.effort, ignoreCase = true) }) {
+            repository.setEffort(sid, "")
+        }
+    }
     val items = allItems[sid]
+    val liveSteps = session?.steps?.takeIf { it.isNotEmpty() } ?: transcriptStepsMap[sid].orEmpty()
     val approval = approvals.firstOrNull { it.sid == sid }
     val working = session?.status == "working"
+    val boardState = swarmBoards[sid]
+    val swarmSummary = boardState?.swarm ?: session?.swarm
+    val hasSwarm = swarmSummary != null && swarmSummary.members.isNotEmpty()
     val loadImage: ImageLoader = remember(sid) { { ref -> repository.image(sid, ref) } }
     var viewing by remember { mutableStateOf<Pair<ToolItem, Int>?>(null) }
+    var tab by rememberSaveable(sid) { mutableIntStateOf(0) } // 0 = Chat, 1 = Swarm
+    var draft by remember(sid) { mutableStateOf(repository.settings.draft(sid)) }
+    var swarmDraft by remember(sid) { mutableStateOf(false) }
+    var skillPickerOpen by remember { mutableStateOf(false) }
+    var skillsLoading by remember { mutableStateOf(false) }
+    val uiScope = rememberCoroutineScope()
+
+    fun openSkillPicker() {
+        skillPickerOpen = true
+        uiScope.launch {
+            skillsLoading = true
+            runCatching { repository.loadSkills(cwd = session?.cwd, sid = sid) }
+            skillsLoading = false
+        }
+    }
+
+    LaunchedEffect(tab, hasSwarm) {
+        if (tab == 1 && !hasSwarm) tab = 0
+        else if (tab == 1 && hasSwarm) repository.loadSwarmBoard(sid)
+    }
 
     val listState = rememberLazyListState()
     val atBottom by remember { derivedStateOf { !listState.canScrollForward } }
@@ -110,16 +160,17 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
             Column(Modifier.weight(1f)) {
                 Text(session?.title ?: "Task", color = C.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val activeModelBadge = when {
-                    session?.billing == "api" && !session.effectiveModel.isNullOrBlank() -> "${modelLabel(session.effectiveModel)} (API)"
+                    session?.billing == "api" && !session.effectiveModel.isNullOrBlank() -> "${modelLabel(session.effectiveModel, models)} (API)"
                     session?.billing == "api" -> "Gemini API"
-                    else -> session?.model?.takeIf { it.isNotBlank() }?.let(::modelLabel)
+                    else -> session?.model?.takeIf { it.isNotBlank() }?.let { modelLabel(it, models) }
                 }
                 Text(
                     listOfNotNull(
                         session?.let { statusStyle(it.status).label },
                         session?.repoName,
                         activeModelBadge,
-                        session?.effort?.let { "${effortLabel(it)} effort" },
+                        session?.effort?.let { "${effortLabel(it, sessionModelEfforts)} effort" },
+                        session?.skill?.takeIf { it.isNotBlank() }?.let { "skill: $it" },
                     ).joinToString(" · "),
                     color = C.Muted, fontSize = 12.sp, fontFamily = Mono, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
@@ -190,11 +241,11 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
                 }
                 DropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }) {
                     MenuHeading("Model, from the next reply")
-                    ModelItems(session?.model.orEmpty()) { modelMenu = false; repository.setModel(sid, it) }
+                    ModelItems(session?.model.orEmpty(), models, onRefresh = { modelMenu = false; uiScope.launch { repository.refreshModels() } }) { modelMenu = false; selectSessionModel(it) }
                 }
                 DropdownMenu(expanded = effortMenu, onDismissRequest = { effortMenu = false }) {
                     MenuHeading("Reasoning effort, from the next reply")
-                    EffortItems(session?.effort.orEmpty()) { effortMenu = false; repository.setEffort(sid, it) }
+                    EffortItems(session?.effort.orEmpty(), sessionModelEfforts) { effortMenu = false; repository.setEffort(sid, it) }
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(
@@ -202,12 +253,18 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
                         onClick = { menu = false; modeMenu = true },
                     )
                     DropdownMenuItem(
-                        text = { Text("Model: ${modelLabel(session?.model)}") },
+                        text = { Text("Model: ${modelLabel(session?.model, models)}") },
                         onClick = { menu = false; modelMenu = true },
                     )
+                    if (sessionModelEfforts.isNotEmpty() || !session?.effort.isNullOrBlank()) {
+                        DropdownMenuItem(
+                            text = { Text("Reasoning effort: ${effortLabel(session?.effort, sessionModelEfforts)}") },
+                            onClick = { menu = false; effortMenu = true },
+                        )
+                    }
                     DropdownMenuItem(
-                        text = { Text("Reasoning effort: ${effortLabel(session?.effort)}") },
-                        onClick = { menu = false; effortMenu = true },
+                        text = { Text("Skill: ${session?.skill?.ifBlank { null } ?: "Auto"}") },
+                        onClick = { menu = false; openSkillPicker() },
                     )
                     DropdownMenuItem(
                         text = { Text(if (session?.autoContinue == true) "Don't continue after usage limits" else "Continue after usage limits reset") },
@@ -223,16 +280,54 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
             Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(C.Surface).padding(4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Box(Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(9.dp)).background(C.Surface3), contentAlignment = Alignment.Center) {
-                Text("Chat", color = C.Text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Box(
+                Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(9.dp))
+                    .background(if (tab == 0) C.Surface3 else Color.Transparent)
+                    .clickable(role = Role.Tab) { tab = 0 },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("Chat", color = if (tab == 0) C.Text else C.Muted, fontSize = 13.sp, fontWeight = if (tab == 0) FontWeight.SemiBold else FontWeight.Normal)
             }
             Box(
                 Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(9.dp)).clickable(role = Role.Tab, onClick = onDiff),
                 contentAlignment = Alignment.Center,
             ) { Text("Changes", color = C.Muted, fontSize = 13.sp) }
+            if (swarmSummary != null) {
+                val swarmLabel = if (swarmSummary.working > 0) "Swarm · ${swarmSummary.working}" else "Swarm (${swarmSummary.members.size})"
+                Box(
+                    Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(9.dp))
+                        .background(if (tab == 1) C.Surface3 else Color.Transparent)
+                        .clickable(role = Role.Tab) { tab = 1 },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        swarmLabel,
+                        color = if (tab == 1) C.Text else if (swarmSummary.working > 0) C.ClayText else C.Muted,
+                        fontSize = 13.sp,
+                        fontWeight = if (tab == 1) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
 
-        if (items == null) {
+        if (tab == 1 && swarmSummary != null) {
+            SwarmBoardPane(
+                swarm = swarmSummary,
+                messages = boardState?.messages.orEmpty(),
+                models = models,
+                loading = boardState?.loading == true,
+                onRefresh = { repository.loadSwarmBoard(sid) },
+                onMention = { member ->
+                    val prefix = "@$member "
+                    if (!draft.startsWith(prefix)) draft = "$prefix$draft"
+                    repository.settings.setDraft(sid, draft)
+                    tab = 0
+                },
+                modifier = Modifier.weight(1f),
+            )
+        } else if (items == null) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = C.Clay) }
         } else {
             LazyColumn(
@@ -243,6 +338,11 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
             ) {
                 items(items, key = { it.key }) { TranscriptItem(it, onDiff, loadImage) { tool, i -> viewing = tool to i } }
                 if (working && approval == null) item(key = "thinking") { ThinkingRow(session.lastActivity) }
+                else if (!working && approval == null && swarmSummary?.active == true) {
+                    item(key = "swarm-active") {
+                        ThinkingRow("Swarm active · ${swarmSummary.working} worker${if (swarmSummary.working == 1) "" else "s"} running")
+                    }
+                }
             }
         }
 
@@ -266,16 +366,38 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
                 onAlways = { repository.answer(approval, allow = true, always = true) },
             )
         }
+        if (liveSteps.isNotEmpty() && tab == 0 && approval == null) {
+            StepsChecklistCard(steps = liveSteps)
+        }
+        if (skillPickerOpen) {
+            SkillPickerDialog(
+                skills = skills,
+                selected = session?.skill,
+                loading = skillsLoading,
+                onSelect = { picked ->
+                    repository.setSkill(sid, picked)
+                    skillPickerOpen = false
+                },
+                onDismiss = { skillPickerOpen = false },
+            )
+        }
         if (approval == null) {
-            var draft by remember(sid) { mutableStateOf(repository.settings.draft(sid)) }
             ReplyBar(
                 voice = repository.voice, sid = sid,
                 text = draft, onText = { draft = it; repository.settings.setDraft(sid, it) },
                 attachments = repository.draftAttachments(sid),
                 mode = session?.mode.orEmpty(), onMode = { repository.setMode(sid, it) },
-                model = session?.model.orEmpty(), onModel = { repository.setModel(sid, it) },
+                model = session?.model.orEmpty(), onModel = ::selectSessionModel,
                 effort = session?.effort.orEmpty(), onEffort = { repository.setEffort(sid, it) },
-                onSend = { text, files -> repository.sendMessage(sid, text, files) }, onError = repository::reportError,
+                models = models, efforts = sessionModelEfforts,
+                onRefreshModels = { uiScope.launch { repository.refreshModels() } },
+                skill = session?.skill.orEmpty(), onSkillPicker = ::openSkillPicker,
+                swarm = swarmDraft || session?.swarmMode == true, onSwarm = { swarmDraft = it },
+                onSend = { text, files, useSwarm ->
+                    repository.sendMessage(sid, text, files, swarm = useSwarm)
+                    swarmDraft = false
+                },
+                onError = repository::reportError,
             )
         }
     }
@@ -423,14 +545,21 @@ private fun ReplyBar(
     mode: String, onMode: (String) -> Unit,
     model: String, onModel: (String) -> Unit,
     effort: String, onEffort: (String) -> Unit,
-    onSend: (String, List<PendingAttachment>) -> Unit, onError: (String) -> Unit,
+    models: List<ModelInfo>, efforts: List<EffortOption>,
+    onRefreshModels: () -> Unit,
+    skill: String, onSkillPicker: () -> Unit,
+    swarm: Boolean, onSwarm: (Boolean) -> Unit,
+    onSend: (String, List<PendingAttachment>, Boolean) -> Unit, onError: (String) -> Unit,
 ) {
-    // Mode, model and effort apply from the next reply, so they sit with the message box as well as in the menu.
+    // Mode, model, effort, skill and swarm apply from the next reply, so they sit with the message box.
     var modeMenu by remember { mutableStateOf(false) }
     var modelMenu by remember { mutableStateOf(false) }
     var effortMenu by remember { mutableStateOf(false) }
     Row(
-        Modifier.padding(start = 12.dp, top = 8.dp),
+        Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(start = 12.dp, end = 12.dp, top = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -458,31 +587,41 @@ private fun ReplyBar(
         }
         Box {
             Chip(
-                if (model.isEmpty()) "Default model" else modelLabel(model),
+                if (model.isEmpty()) "Default model" else modelLabel(model, models),
                 onClick = { modelMenu = true }, on = model.isNotEmpty(),
             )
             DropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }) {
                 MenuHeading("Model, from the next reply")
-                ModelItems(model) { modelMenu = false; onModel(it) }
+                ModelItems(model, models, onRefresh = { modelMenu = false; onRefreshModels() }) { modelMenu = false; onModel(it) }
             }
         }
-        Box {
-            Chip(
-                if (effort.isEmpty()) "Default effort" else "${effortLabel(effort)} effort",
-                onClick = { effortMenu = true }, on = effort.isNotEmpty(),
-            )
-            DropdownMenu(expanded = effortMenu, onDismissRequest = { effortMenu = false }) {
-                MenuHeading("Reasoning effort, from the next reply")
-                EffortItems(effort) { effortMenu = false; onEffort(it) }
+        if (efforts.isNotEmpty() || effort.isNotEmpty()) {
+            Box {
+                Chip(
+                    if (effort.isEmpty()) "Default effort" else "${effortLabel(effort, efforts)} effort",
+                    onClick = { effortMenu = true }, on = effort.isNotEmpty(),
+                )
+                DropdownMenu(expanded = effortMenu, onDismissRequest = { effortMenu = false }) {
+                    MenuHeading("Reasoning effort, from the next reply")
+                    EffortItems(effort, efforts) { effortMenu = false; onEffort(it) }
+                }
             }
         }
+        Chip(
+            skill.ifBlank { "Skill" },
+            onClick = onSkillPicker,
+            on = skill.isNotBlank(),
+            icon = R.drawable.ic_file,
+            maxWidth = 160.dp,
+        )
+        Chip("Swarm", onClick = { onSwarm(!swarm) }, on = swarm, icon = R.drawable.ic_swarm)
     }
     AttachmentChips(attachments, Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp))
     Row(Modifier.padding(start = 4.dp, end = 12.dp, top = 8.dp, bottom = 12.dp), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Box(Modifier.height(52.dp), contentAlignment = Alignment.Center) { AttachButton(attachments, onError) }
         TextField(
             value = text, onValueChange = onText,
-            placeholder = { Text("Steer AGY, or /command…", color = C.Faint) },
+            placeholder = { Text(if (swarm) "Describe task for swarm…" else "Steer AGY, or /command…", color = C.Faint) },
             trailingIcon = { MicButton(voice, owner = sid, sid = sid, text = text, onText = onText, onError = onError, size = 40.dp) },
             maxLines = 6,
             textStyle = TextStyle(fontSize = 15.sp, color = C.Text),
@@ -500,7 +639,7 @@ private fun ReplyBar(
                 .clip(RoundedCornerShape(16.dp))
                 .background(if (canSend) C.Clay else C.Surface)
                 .clickable(enabled = canSend, role = Role.Button) {
-                    onSend(text.trim(), attachments.toList())
+                    onSend(text.trim(), attachments.toList(), swarm)
                     onText("")
                     attachments.clear()
                 }
@@ -547,13 +686,15 @@ private fun LimitBanner(session: SessionSummary, onAutoContinue: (Boolean) -> Un
     }
 }
 
-/** Picks a new working folder for the task: one of the bridge's projects, or any path. */
+/** Picks a new working folder for the task: browse any folder, pick one of the bridge's projects, or enter a path. */
 @Composable
 private fun MoveFolderDialog(repository: Repository, session: SessionSummary, onDone: () -> Unit) {
     val repos by repository.repos.collectAsStateWithLifecycle()
+    val roots by repository.roots.collectAsStateWithLifecycle()
     var path by remember { mutableStateOf(session.cwd) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var browseOpen by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     AlertDialog(
         onDismissRequest = onDone,
@@ -569,8 +710,9 @@ private fun MoveFolderDialog(repository: Repository, session: SessionSummary, on
                     label = { Text("Folder") }, textStyle = TextStyle(fontFamily = Mono, fontSize = 13.sp),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Chip("Browse folders…", onClick = { browseOpen = true }, icon = R.drawable.ic_folder)
                 error?.let { Text(it, color = C.Red, fontSize = 13.sp) }
-                Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
+                Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
                     repos.forEach { r ->
                         Text(
                             r.path.replace(Regex("^/data/data/com\\.termux/files/home"), "~"),
@@ -599,6 +741,22 @@ private fun MoveFolderDialog(repository: Repository, session: SessionSummary, on
         },
         dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } },
     )
+    if (browseOpen) {
+        FolderBrowserDialog(
+            initialPath = path.trim().ifBlank { session.cwd },
+            roots = roots,
+            onListDir = repository::listDir,
+            onCreateFolder = { parent, name, git ->
+                repository.createFolder(name = name, parent = parent, git = git)
+            },
+            onSelect = { chosen ->
+                path = chosen
+                error = null
+                browseOpen = false
+            },
+            onDismiss = { browseOpen = false },
+        )
+    }
 }
 
 /** AGY's questions (ask_question / AskUserQuestion): pick an option, several where allowed, or write your own answer. */
@@ -675,6 +833,292 @@ private fun QuestionCard(approval: Approval, onSend: (Map<String, String>) -> Un
                 "Send", { onSend(answers) }, Modifier.weight(1f),
                 enabled = approval.questions.isNotEmpty() && answers.size == approval.questions.size,
             )
+        }
+    }
+}
+
+/** Live view of the native swarm workers and board feed for the active session. */
+@Composable
+private fun SwarmBoardPane(
+    swarm: SwarmSummary,
+    messages: List<SwarmBoardMessage>,
+    models: List<ModelInfo>,
+    loading: Boolean,
+    onRefresh: () -> Unit,
+    onMention: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LazyColumn(
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item(key = "swarm-header") {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(C.Card)
+                    .border(1.dp, C.Border, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CcIcon(R.drawable.ic_swarm, if (swarm.active) C.ClayText else C.Muted, 18.dp)
+                    Text(
+                        swarm.title.ifBlank { "Swarm" },
+                        color = C.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                    )
+                    if (loading) CircularProgressIndicator(Modifier.size(16.dp), color = C.Clay, strokeWidth = 2.dp)
+                    else IconBtn(R.drawable.ic_refresh, "Refresh swarm board", onRefresh, tint = C.Muted)
+                }
+                Text(
+                    listOfNotNull(
+                        "${swarm.working} working",
+                        "${swarm.waiting} waiting",
+                        swarm.killed.takeIf { it > 0 }?.let { "$it killed" },
+                        "${swarm.head} posts",
+                    ).joinToString(" · "),
+                    color = C.Muted, fontSize = 12.sp, fontFamily = Mono,
+                )
+            }
+        }
+        item(key = "members-heading") {
+            Text(
+                "MEMBERS (${swarm.members.size})",
+                color = C.Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.8.sp,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+        items(swarm.members, key = { "member-${it.name}" }) { m ->
+            SwarmMemberCard(m, models = models, onClick = { if (!m.killed) onMention(m.name) })
+        }
+        item(key = "board-heading") {
+            Text(
+                "BOARD (${messages.size})",
+                color = C.Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.8.sp,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+        }
+        if (messages.isEmpty()) {
+            item(key = "board-empty") {
+                Text(
+                    if (loading) "Loading board…" else "No board posts yet.",
+                    color = C.Faint, fontSize = 13.sp, modifier = Modifier.padding(vertical = 8.dp),
+                )
+            }
+        } else {
+            items(messages, key = { "msg-${it.seq}" }) { msg ->
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(C.Surface)
+                        .border(1.dp, C.Border, RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("#${msg.seq}", color = C.ClayText, fontSize = 11.5.sp, fontFamily = Mono, fontWeight = FontWeight.SemiBold)
+                        Text(msg.agent.ifBlank { "unknown" }, color = C.Text, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        msg.channel?.takeIf { it.isNotBlank() && it != "main" }?.let { ch ->
+                            Text("#$ch", color = C.Muted, fontSize = 11.5.sp, fontFamily = Mono)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (msg.time.isNotBlank()) Text(msg.time, color = C.Faint, fontSize = 11.sp, fontFamily = Mono)
+                    }
+                    RichText(msg.text)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SwarmMemberCard(member: SwarmMemberSummary, models: List<ModelInfo>, onClick: () -> Unit) {
+    val dotColor = when {
+        member.failure != null -> C.Red
+        member.killed -> C.Faint
+        member.status == "working" -> C.Clay
+        else -> C.Green
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(C.Card)
+            .border(1.dp, C.Border, RoundedCornerShape(12.dp))
+            .clickable(enabled = !member.killed, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(member.name, color = C.Text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(member.role, color = C.Muted, fontSize = 11.5.sp, fontFamily = Mono)
+                if (member.model.isNotBlank()) {
+                    Text("· ${modelLabel(member.model, models)}", color = C.Faint, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            val sub = buildString {
+                append(member.failure ?: member.status)
+                if (member.activity.isNotBlank()) append(" · ${member.activity}")
+                if (member.posts > 0) append(" · ${member.posts} post${if (member.posts == 1) "" else "s"}")
+            }
+            Text(sub, color = if (member.failure != null) C.Red else C.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun StepsChecklistCard(steps: List<StepItem>) {
+    val counts = remember(steps) { StepsText.counts(steps) }
+    val allDone = counts.allFinished
+    var expanded by remember { mutableStateOf(!allDone) }
+    var prevAllDone by remember { mutableStateOf(allDone) }
+    var showAll by remember { mutableStateOf(false) }
+
+    LaunchedEffect(allDone) {
+        if (!prevAllDone && allDone) expanded = false
+        else if (prevAllDone && !allDone) expanded = true
+        prevAllDone = allDone
+    }
+
+    val accentColor = when {
+        counts.failed > 0 -> C.Red
+        allDone -> C.Green
+        else -> C.Clay
+    }
+    val fraction = ((counts.done + counts.skipped + counts.failed).toFloat() / counts.total.coerceAtLeast(1)).coerceIn(0f, 1f)
+    val activeTitle = remember(steps) { StepsText.currentStepTitle(steps) }
+
+    Column(
+        Modifier
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(C.Card)
+            .border(1.dp, C.Border, RoundedCornerShape(14.dp))
+            .animateContentSize(),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable(role = Role.Button) { expanded = !expanded }
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            CcIcon(
+                when {
+                    counts.failed > 0 -> R.drawable.ic_x
+                    allDone -> R.drawable.ic_check
+                    else -> R.drawable.ic_list
+                },
+                accentColor,
+                15.dp,
+            )
+            Text(
+                StepsText.summaryLine(steps),
+                color = C.Text,
+                fontSize = 12.5.sp,
+                fontFamily = Mono,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            if (!expanded && activeTitle != null) {
+                Text(
+                    "· $activeTitle",
+                    color = C.Muted,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            CcIcon(
+                if (expanded) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right,
+                C.Muted,
+                16.dp,
+            )
+        }
+        Box(Modifier.fillMaxWidth().height(2.dp).background(C.Surface2)) {
+            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(accentColor))
+        }
+        if (expanded) {
+            val win = remember(steps, showAll) {
+                if (showAll || steps.size <= 7) app.ccmobile.data.StepWindow(steps, 0, 0)
+                else StepsText.window(steps, maxVisible = 7)
+            }
+            Column(
+                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (win.earlierHidden > 0) {
+                    Text(
+                        "⋮ ${win.earlierHidden} earlier",
+                        color = C.Faint,
+                        fontSize = 11.5.sp,
+                        fontFamily = Mono,
+                        modifier = Modifier.clickable { showAll = true },
+                    )
+                }
+                win.items.forEach { step ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        when {
+                            step.isDone -> CcIcon(R.drawable.ic_check, C.Green, 14.dp)
+                            step.isFailed -> CcIcon(R.drawable.ic_x, C.Red, 14.dp)
+                            step.isSkipped -> Box(Modifier.size(14.dp), contentAlignment = Alignment.Center) {
+                                Text("⊘", color = C.Muted, fontSize = 12.sp, fontFamily = Mono)
+                            }
+                            step.isInProgress -> CircularProgressIndicator(Modifier.size(13.dp), color = C.Clay, strokeWidth = 1.8.dp)
+                            else -> Box(Modifier.size(14.dp), contentAlignment = Alignment.Center) {
+                                Box(Modifier.size(9.dp).border(1.5.dp, C.Faint, CircleShape))
+                            }
+                        }
+                        Text(
+                            step.title,
+                            color = when {
+                                step.isFailed -> C.Red
+                                step.isInProgress -> C.Text
+                                step.isDone || step.isSkipped -> C.Muted
+                                else -> C.TextSoft
+                            },
+                            fontSize = 12.5.sp,
+                            fontWeight = if (step.isInProgress) FontWeight.Medium else FontWeight.Normal,
+                            textDecoration = if (step.isSkipped) TextDecoration.LineThrough else TextDecoration.None,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                if (win.laterHidden > 0) {
+                    Text(
+                        "⋮ ${win.laterHidden} more (tap to show all)",
+                        color = C.Faint,
+                        fontSize = 11.5.sp,
+                        fontFamily = Mono,
+                        modifier = Modifier.clickable { showAll = true },
+                    )
+                } else if (showAll && steps.size > 7) {
+                    Text(
+                        "Show fewer",
+                        color = C.Faint,
+                        fontSize = 11.5.sp,
+                        fontFamily = Mono,
+                        modifier = Modifier.clickable { showAll = false },
+                    )
+                }
+            }
         }
     }
 }

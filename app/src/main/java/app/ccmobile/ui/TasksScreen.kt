@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -71,6 +72,8 @@ import app.ccmobile.R
 import app.ccmobile.data.VoiceInput
 import app.ccmobile.data.ClaudeSession
 import app.ccmobile.data.ConnState
+import app.ccmobile.data.EffortOption
+import app.ccmobile.data.ModelInfo
 import app.ccmobile.data.PendingAttachment
 import app.ccmobile.data.Repo
 import app.ccmobile.data.Repository
@@ -89,18 +92,28 @@ fun TasksScreen(
     val claudeSessions by repository.claudeSessions.collectAsStateWithLifecycle()
     val roots by repository.roots.collectAsStateWithLifecycle()
     val limits by repository.limits.collectAsStateWithLifecycle()
+    val auth by repository.auth.collectAsStateWithLifecycle()
+    val models by repository.models.collectAsStateWithLifecycle()
+    val efforts by repository.efforts.collectAsStateWithLifecycle()
     val settings = repository.settings
 
     var repoPath by rememberSaveable { mutableStateOf(settings.lastRepo) }
-    val repo = repos.firstOrNull { it.path == repoPath } ?: repos.firstOrNull()
+    val selectedPath = repoPath.ifBlank { repos.firstOrNull()?.path.orEmpty() }.ifBlank { null }
+    val repo = repos.firstOrNull { it.path == selectedPath }
     var prompt by remember { mutableStateOf(settings.draft("")) }
     var mode by rememberSaveable(settings.mode) { mutableStateOf(settings.mode) }
     var model by rememberSaveable(settings.model) { mutableStateOf(settings.model) }
     var effort by rememberSaveable(settings.effort) { mutableStateOf(settings.effort) }
+    var swarm by rememberSaveable { mutableStateOf(false) }
+    var skill by rememberSaveable { mutableStateOf("") }
+    var skillPickerOpen by remember { mutableStateOf(false) }
+    var skillsLoading by remember { mutableStateOf(false) }
+    val skills by repository.skills.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var starting by remember { mutableStateOf(false) }
     var resuming by remember { mutableStateOf<String?>(null) }
     var newFolder by rememberSaveable { mutableStateOf(false) }
+    var browseFolder by rememberSaveable { mutableStateOf(false) }
     val attachments = repository.draftAttachments("")
     val scope = rememberCoroutineScope()
 
@@ -111,20 +124,41 @@ fun TasksScreen(
     LaunchedEffect(tab, conn is ConnState.Connected) {
         if (tab == 2 && conn is ConnState.Connected) repository.refreshClaudeSessions()
     }
-    // Phone tasks don't need a repo; they run in the bridge's first root.
-    val cwd = repo?.path
+    val cwd = selectedPath
     val canStart = (prompt.isNotBlank() || attachments.isNotEmpty()) && cwd != null && conn is ConnState.Connected && !starting
+
+    fun openSkillPicker() {
+        skillPickerOpen = true
+        if (conn is ConnState.Connected) {
+            scope.launch {
+                skillsLoading = true
+                runCatching { repository.loadSkills(cwd = selectedPath) }
+                skillsLoading = false
+            }
+        }
+    }
 
     fun start() {
         val target = cwd ?: return
         starting = true
         scope.launch {
-            val sid = repository.start(target, prompt.trim(), mode, model.ifBlank { null }, effort.ifBlank { null }, attachments.toList())
+            val sid = repository.start(
+                target,
+                prompt.trim(),
+                mode,
+                model.ifBlank { null },
+                effort.ifBlank { null },
+                attachments.toList(),
+                swarm = swarm,
+                skill = skill.ifBlank { null },
+            )
             starting = false
             if (sid != null) {
                 prompt = ""
                 settings.setDraft("", "")
                 attachments.clear()
+                swarm = false
+                skill = ""
                 onOpen(sid)
             }
         }
@@ -143,7 +177,15 @@ fun TasksScreen(
     Column(Modifier.fillMaxSize().background(C.Bg).safeDrawingPadding().imePadding()) {
         Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             RepoPicker(
-                repos, repo, onPick = { repoPath = it.path }, onRefresh = repository::refreshRepos,
+                repos = repos,
+                selectedPath = selectedPath,
+                selectedRepo = repo,
+                onPick = {
+                    repoPath = it.path
+                    settings.lastRepo = it.path
+                },
+                onRefresh = repository::refreshRepos,
+                onBrowseFolders = { browseFolder = true }.takeIf { conn is ConnState.Connected },
                 onNewFolder = { newFolder = true }.takeIf { conn is ConnState.Connected && roots.isNotEmpty() },
                 modifier = Modifier.weight(1f),
             )
@@ -161,6 +203,25 @@ fun TasksScreen(
             IconBtn(R.drawable.ic_settings, "Settings", onSettings)
         }
         ConnectionBanner(conn, onSettings)
+        if (conn is ConnState.Connected && auth?.needsRelogin == true) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(C.Surface2)
+                    .clickable(onClick = onSettings)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Google login expired — tap to sign in again",
+                    color = C.Red,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f),
+                )
+                Text("Sign in", color = C.ClayText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
 
         LazyColumn(Modifier.weight(1f)) {
             item {
@@ -172,8 +233,18 @@ fun TasksScreen(
                     Composer(
                         prompt = prompt, onPrompt = { prompt = it; settings.setDraft("", it) },
                         mode = mode, onMode = { mode = it },
-                        model = model, onModel = { model = it },
+                        model = model, onModel = { picked ->
+                            model = picked
+                            val nextEfforts = effortsForModel(picked, models, efforts)
+                            if (effort.isNotEmpty() && nextEfforts.none { it.id.equals(effort, ignoreCase = true) }) {
+                                effort = ""
+                            }
+                        },
                         effort = effort, onEffort = { effort = it },
+                        models = models, efforts = efforts,
+                        onRefreshModels = { if (conn is ConnState.Connected) scope.launch { repository.refreshModels() } },
+                        swarm = swarm, onSwarm = { swarm = it },
+                        skill = skill, onSkillPicker = ::openSkillPicker,
                         canStart = canStart, starting = starting, onStart = ::start,
                         attachments = attachments, onError = repository::reportError, voice = repository.voice,
                     )
@@ -216,10 +287,35 @@ fun TasksScreen(
             }
         }
     }
+    if (browseFolder) {
+        FolderBrowserDialog(
+            initialPath = selectedPath ?: roots.firstOrNull(),
+            roots = roots,
+            onListDir = repository::listDir,
+            onCreateFolder = { parent, name, git ->
+                repository.createFolder(name = name, parent = parent, git = git)
+            },
+            onSelect = { chosen ->
+                repoPath = chosen
+                settings.lastRepo = chosen
+                browseFolder = false
+            },
+            onDismiss = { browseFolder = false },
+        )
+    }
+    if (skillPickerOpen) {
+        SkillPickerDialog(
+            skills = skills,
+            selected = skill.ifBlank { null },
+            loading = skillsLoading,
+            onSelect = { skill = it; skillPickerOpen = false },
+            onDismiss = { skillPickerOpen = false },
+        )
+    }
     if (newFolder) {
         NewFolderDialog(
             roots = roots,
-            onCreate = repository::createFolder,
+            onCreate = { root, name, git -> repository.createFolder(root = root, name = name, git = git) },
             onCreated = { repoPath = it; newFolder = false },
             onDismiss = { newFolder = false },
         )
@@ -229,12 +325,13 @@ fun TasksScreen(
 @Composable
 private fun NewFolderDialog(
     roots: List<String>,
-    onCreate: suspend (root: String, name: String) -> Result<String>,
+    onCreate: suspend (root: String, name: String, git: Boolean) -> Result<String>,
     onCreated: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var root by rememberSaveable { mutableStateOf(roots.first()) }
     var name by rememberSaveable { mutableStateOf("") }
+    var initGit by rememberSaveable { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var creating by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -243,7 +340,7 @@ private fun NewFolderDialog(
         creating = true
         error = null
         scope.launch {
-            onCreate(root, name.trim()).onSuccess(onCreated).onFailure { error = it.message }
+            onCreate(root, name.trim(), initGit).onSuccess(onCreated).onFailure { error = it.message }
             creating = false
         }
     }
@@ -268,10 +365,20 @@ private fun NewFolderDialog(
                     label = { Text("Name") }, placeholder = { Text("my-app") },
                     prefix = { Text(shortPath(root).trimEnd('/') + "/", color = C.Muted, fontFamily = Mono) },
                     singleLine = true, isError = error != null,
-                    supportingText = { Text(error ?: "Created as an empty git repository.") },
+                    supportingText = {
+                        Text(error ?: if (initGit) "Creates a new git repository." else "Creates a new working folder.")
+                    },
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { create() }),
                 )
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { initGit = !initGit }.padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = initGit, onCheckedChange = { initGit = it })
+                    Spacer(Modifier.size(4.dp))
+                    Text("Initialize git repository", color = C.Text, fontSize = 14.sp)
+                }
             }
         },
         confirmButton = {
@@ -289,6 +396,10 @@ private fun Composer(
     mode: String, onMode: (String) -> Unit,
     model: String, onModel: (String) -> Unit,
     effort: String, onEffort: (String) -> Unit,
+    models: List<ModelInfo>, efforts: List<EffortOption>,
+    onRefreshModels: () -> Unit,
+    swarm: Boolean, onSwarm: (Boolean) -> Unit,
+    skill: String, onSkillPicker: () -> Unit,
     canStart: Boolean, starting: Boolean, onStart: () -> Unit,
     attachments: SnapshotStateList<PendingAttachment>, onError: (String) -> Unit, voice: VoiceInput,
 ) {
@@ -339,24 +450,38 @@ private fun Composer(
                 }
             }
             var menu by remember { mutableStateOf(false) }
+            val modelEfforts = remember(model, models, efforts) { effortsForModel(model, models, efforts) }
             Box {
-                // One chip for model and effort keeps the composer row short: "Opus · High".
-                val modelText = modelLabels.firstOrNull { it.first == model }?.second ?: model
-                Chip(if (effort.isEmpty()) modelText else "$modelText · ${effortLabel(effort)}", onClick = { menu = true })
+                // One chip for model and effort keeps the composer row short: "4 Neon · XHigh".
+                val modelText = modelLabel(model, models)
+                val showEff = effort.isNotEmpty() && (modelEfforts.isNotEmpty() || model.isEmpty())
+                Chip(if (!showEff) modelText else "$modelText · ${effortLabel(effort, modelEfforts)}", onClick = { menu = true })
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     MenuHeading("Model")
-                    modelLabels.forEach { (value, label) ->
-                        DropdownMenuItem(
-                            text = { Text(if (value.isEmpty()) "Default model" else label) },
-                            onClick = { onModel(value); menu = false },
-                            trailingIcon = { if (value == model) CcIcon(R.drawable.ic_check, C.ClayText, 16.dp) },
+                    ModelItems(model, models, onRefresh = { menu = false; onRefreshModels() }) { onModel(it); menu = false }
+                    if (modelEfforts.isNotEmpty() || effort.isNotEmpty()) {
+                        HorizontalDivider(color = C.Border)
+                        MenuHeading("Reasoning effort")
+                        EffortItems(effort, modelEfforts) { onEffort(it); menu = false }
+                    } else if (model.isNotEmpty() && models.isNotEmpty()) {
+                        HorizontalDivider(color = C.Border)
+                        Text(
+                            "Fixed reasoning effort",
+                            color = C.Muted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         )
                     }
-                    HorizontalDivider(color = C.Border)
-                    MenuHeading("Reasoning effort")
-                    EffortItems(effort) { onEffort(it); menu = false }
                 }
             }
+            Chip(
+                skill.ifEmpty { "Skill" },
+                onClick = onSkillPicker,
+                on = skill.isNotEmpty(),
+                icon = R.drawable.ic_file,
+                maxWidth = 160.dp,
+            )
+            Chip("Swarm", onClick = { onSwarm(!swarm) }, on = swarm, icon = R.drawable.ic_swarm)
           }
             Box(
                 Modifier
@@ -376,10 +501,21 @@ private fun Composer(
 
 @Composable
 private fun RepoPicker(
-    repos: List<Repo>, selected: Repo?, onPick: (Repo) -> Unit, onRefresh: () -> Unit,
-    onNewFolder: (() -> Unit)?, modifier: Modifier = Modifier,
+    repos: List<Repo>,
+    selectedPath: String?,
+    selectedRepo: Repo?,
+    onPick: (Repo) -> Unit,
+    onRefresh: () -> Unit,
+    onBrowseFolders: (() -> Unit)?,
+    onNewFolder: (() -> Unit)?,
+    modifier: Modifier = Modifier,
 ) {
     var open by remember { mutableStateOf(false) }
+    val displayTitle = selectedRepo?.name
+        ?: selectedPath?.trimEnd('/')?.substringAfterLast('/')?.ifEmpty { selectedPath }
+        ?: "Choose a folder"
+    val displaySubtitle = selectedPath?.let { listOfNotNull(selectedRepo?.branch, shortPath(it)).joinToString(" · ") }
+        ?: "Browse or pick a working folder"
     Box(modifier) {
         Row(
             Modifier
@@ -395,16 +531,23 @@ private fun RepoPicker(
         ) {
             CcIcon(R.drawable.ic_folder, C.Clay)
             Column(Modifier.weight(1f)) {
-                Text(selected?.name ?: "Choose a repository", color = C.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text(displayTitle, color = C.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    selected?.let { listOfNotNull(it.branch, shortPath(it.path)).joinToString(" · ") }
-                        ?: "Repos are found under the bridge's --roots",
+                    displaySubtitle,
                     color = C.Muted, fontSize = 12.sp, fontFamily = Mono, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
             CcIcon(R.drawable.ic_chevron_down, C.Muted, 18.dp)
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            if (onBrowseFolders != null) {
+                DropdownMenuItem(
+                    text = { Text("Browse folders…", color = C.Clay, fontWeight = FontWeight.Medium) },
+                    leadingIcon = { CcIcon(R.drawable.ic_folder, C.Clay, 18.dp) },
+                    onClick = { open = false; onBrowseFolders() },
+                )
+                HorizontalDivider(color = C.Surface2)
+            }
             if (repos.isEmpty()) DropdownMenuItem(text = { Text("No git repositories found") }, onClick = { open = false })
             repos.forEach { r ->
                 DropdownMenuItem(
@@ -470,6 +613,18 @@ private fun TaskRow(s: SessionSummary, host: String, onClick: () -> Unit, onArch
                 if (s.billing == "api") {
                     Text("· API", color = C.ClayText, fontSize = 11.5.sp, fontFamily = Mono, fontWeight = FontWeight.Medium)
                 }
+                s.swarm?.takeIf { it.members.isNotEmpty() }?.let { sw ->
+                    val label = if (sw.working > 0) "· Swarm ${sw.working} working" else "· Swarm (${sw.members.size})"
+                    Text(label, color = if (sw.working > 0) C.ClayText else C.Muted, fontSize = 11.5.sp, fontFamily = Mono, fontWeight = FontWeight.Medium)
+                }
+                s.steps.takeIf { it.isNotEmpty() }?.let { st ->
+                    val c = app.ccmobile.data.StepsText.counts(st)
+                    Text(
+                        "· ${app.ccmobile.data.StepsText.summaryLine(st)}",
+                        color = if (c.failed > 0) C.Red else if (c.allFinished) C.GreenPill else C.ClayText,
+                        fontSize = 11.5.sp, fontFamily = Mono, fontWeight = FontWeight.Medium,
+                    )
+                }
                 Spacer(Modifier.weight(1f))
                 s.ports.forEach { PortChip(it, host) }
             }
@@ -525,29 +680,73 @@ fun MenuHeading(text: String) {
 
 /** Models as menu items; [selected] is ticked. */
 @Composable
-fun ModelItems(selected: String, onSelect: (String) -> Unit) {
-    modelLabels.forEach { (value, label) ->
+fun ModelItems(
+    selected: String,
+    models: List<ModelInfo>,
+    onRefresh: (() -> Unit)? = null,
+    onSelect: (String) -> Unit,
+) {
+    val entries = buildList {
+        add("" to "Default model")
+        models.forEach { m ->
+            add(m.id to m.shortLabel.ifBlank { m.label.ifBlank { m.id } })
+        }
+        if (selected.isNotBlank() && UsageText.findModel(selected, models) == null) {
+            add(selected to modelLabel(selected, models))
+        }
+    }
+    entries.forEach { (value, label) ->
+        val isSelected = if (value.isEmpty()) selected.isEmpty()
+        else value == selected || (value == UsageText.findModel(selected, models)?.id)
         DropdownMenuItem(
-            text = { Text(if (value.isEmpty()) "Default model" else label, fontWeight = FontWeight.Medium) },
+            text = { Text(label, fontWeight = FontWeight.Medium) },
             onClick = { onSelect(value) },
-            trailingIcon = { if (value == selected) CcIcon(R.drawable.ic_check, C.ClayText, 16.dp) },
+            trailingIcon = { if (isSelected) CcIcon(R.drawable.ic_check, C.ClayText, 16.dp) },
+        )
+    }
+    if (models.isEmpty()) {
+        Text(
+            "Connect to load available models",
+            color = C.Muted,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+    }
+    if (onRefresh != null) {
+        DropdownMenuItem(
+            text = { Text("Refresh models", color = C.ClayText, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
+            onClick = onRefresh,
         )
     }
 }
 
 /** Effort levels as menu items, with what each one means; [selected] is ticked. */
 @Composable
-fun EffortItems(selected: String, onSelect: (String) -> Unit) {
-    effortLabels.forEach { (value, label) ->
+fun EffortItems(
+    selected: String,
+    efforts: List<EffortOption>,
+    onSelect: (String) -> Unit,
+) {
+    val entries = buildList {
+        add(EffortOption("", "Default"))
+        addAll(efforts)
+        if (selected.isNotBlank() && efforts.none { it.id.equals(selected, ignoreCase = true) }) {
+            add(EffortOption(selected, effortLabel(selected, efforts)))
+        }
+    }
+    entries.forEach { eff ->
+        val desc = effortDescription(eff.id)
         DropdownMenuItem(
             text = {
                 Column(Modifier.padding(vertical = 4.dp)) {
-                    Text(label, fontWeight = FontWeight.Medium)
-                    Text(effortDescription(value), fontSize = 12.sp, lineHeight = 16.sp, color = C.Muted)
+                    Text(eff.label.ifBlank { effortLabel(eff.id) }, fontWeight = FontWeight.Medium)
+                    if (desc.isNotBlank()) {
+                        Text(desc, fontSize = 12.sp, lineHeight = 16.sp, color = C.Muted)
+                    }
                 }
             },
-            onClick = { onSelect(value) },
-            trailingIcon = { if (value == selected) CcIcon(R.drawable.ic_check, C.ClayText, 16.dp) },
+            onClick = { onSelect(eff.id) },
+            trailingIcon = { if (eff.id.equals(selected, ignoreCase = true) || (eff.id.isEmpty() && selected.isEmpty())) CcIcon(R.drawable.ic_check, C.ClayText, 16.dp) },
         )
     }
 }

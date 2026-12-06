@@ -10,6 +10,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -55,6 +56,8 @@ import app.ccmobile.data.AuthStatus
 import app.ccmobile.data.BridgeKind
 import app.ccmobile.data.BridgeLauncher
 import app.ccmobile.data.ConnState
+import app.ccmobile.data.ProxyConfig
+import app.ccmobile.data.ProxyTestResult
 import app.ccmobile.data.Repository
 import app.ccmobile.data.UsageText
 import app.ccmobile.notify.BridgeService
@@ -106,23 +109,55 @@ fun SettingsScreen(repository: Repository, onBack: (() -> Unit)?, onLogin: () ->
     }
     var notify by remember { mutableStateOf(settings.notify && Notifier.canPost(context)) }
     // Who AGY on the connected bridge is signed in as; checked again after logging in or returning from browser.
+    val liveAuth by repository.auth.collectAsStateWithLifecycle()
+    val models by repository.models.collectAsStateWithLifecycle()
+    val efforts by repository.efforts.collectAsStateWithLifecycle()
+    var refreshingModels by remember { mutableStateOf(false) }
     var auth by remember { mutableStateOf<Result<AuthStatus>?>(null) }
+    var proxy by remember { mutableStateOf<Result<ProxyConfig>?>(null) }
     val scope = rememberCoroutineScope()
-    LaunchedEffect(conn) { auth = if (conn is ConnState.Connected) repository.authStatus() else null }
+    LaunchedEffect(conn) {
+        if (conn is ConnState.Connected) {
+            auth = repository.authStatus()
+            proxy = repository.proxyConfig()
+        } else {
+            auth = null
+            proxy = null
+        }
+    }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        if (conn is ConnState.Connected) scope.launch { auth = repository.authStatus() }
+        if (conn is ConnState.Connected) {
+            scope.launch {
+                auth = repository.authStatus()
+                proxy = repository.proxyConfig()
+            }
+        }
     }
 
     var geminiApiKeyInput by remember { mutableStateOf(settings.geminiApiKey) }
     var dailyApiLimitInput by remember { mutableStateOf(settings.dailyApiLimitUsd) }
     var selectedProvider by remember { mutableStateOf("google") }
     var isSavingAuth by remember { mutableStateOf(false) }
-    LaunchedEffect(auth) {
-        val st = auth?.getOrNull() ?: return@LaunchedEffect
+    var isRenewingAuth by remember { mutableStateOf(false) }
+    LaunchedEffect(auth, liveAuth) {
+        val st = liveAuth ?: auth?.getOrNull() ?: return@LaunchedEffect
         st.provider?.let { selectedProvider = it }
         if (st.dailyApiLimitUsd > 0 && dailyApiLimitInput.isBlank()) {
             dailyApiLimitInput = String.format(java.util.Locale.US, "%.2f", st.dailyApiLimitUsd)
         }
+    }
+
+    var proxyMode by remember { mutableStateOf(settings.proxyMode) }
+    var proxyUrlInput by remember { mutableStateOf(settings.proxyUrl) }
+    var noProxyInput by remember { mutableStateOf(settings.noProxy) }
+    var isSavingProxy by remember { mutableStateOf(false) }
+    var isTestingProxy by remember { mutableStateOf(false) }
+    var proxyTest by remember { mutableStateOf<ProxyTestResult?>(null) }
+    LaunchedEffect(proxy) {
+        val cfg = proxy?.getOrNull() ?: return@LaunchedEffect
+        proxyMode = cfg.mode
+        if (cfg.url.isNotBlank()) proxyUrlInput = cfg.url
+        if (cfg.noProxy.isNotBlank()) noProxyInput = cfg.noProxy
     }
 
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -181,15 +216,166 @@ fun SettingsScreen(repository: Repository, onBack: (() -> Unit)?, onLogin: () ->
                 )
             }
 
+            Section("Proxy") {
+                val proxyCfg = proxy?.getOrNull()
+                Text(
+                    when {
+                        conn !is ConnState.Connected -> "Connect to a bridge to configure AGY's outbound proxy."
+                        proxy == null -> "Checking…"
+                        proxyCfg == null -> proxy?.exceptionOrNull()?.message ?: "Couldn't load proxy settings."
+                        proxyCfg.mode == "http" -> "Explicit proxy · ${proxyCfg.effectiveUrl}"
+                        proxyCfg.mode == "direct" -> "Direct connection (bypassing HTTP proxy)"
+                        proxyCfg.effectiveUrl.isNotBlank() -> "Auto · using ${proxyCfg.effectiveUrl}"
+                        else -> "Auto · bridge / wrapper default"
+                    },
+                    color = when {
+                        conn is ConnState.Connected && proxy != null && proxyCfg == null -> C.Red
+                        proxyCfg?.mode == "http" -> C.GreenPill
+                        else -> C.TextSoft
+                    },
+                    fontSize = 14.sp,
+                )
+
+                Segmented(
+                    options = listOf(
+                        "auto" to "Auto",
+                        "http" to "HTTP Proxy",
+                        "direct" to "Direct",
+                    ),
+                    selected = proxyMode,
+                    onSelect = { next ->
+                        proxyMode = next
+                        proxyTest = null
+                        val canSaveNow = conn is ConnState.Connected && !isSavingProxy &&
+                            (next != "http" || proxyUrlInput.isNotBlank())
+                        if (canSaveNow) {
+                            scope.launch {
+                                isSavingProxy = true
+                                val res = repository.setProxy(
+                                    next,
+                                    if (next == "http") proxyUrlInput.trim() else "",
+                                    noProxyInput.trim(),
+                                )
+                                if (res.isSuccess) proxy = res
+                                else repository.reportError(res.exceptionOrNull()?.message ?: "Failed to update proxy mode.")
+                                isSavingProxy = false
+                            }
+                        }
+                    },
+                )
+
+                if (proxyMode == "http") {
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            "v2rayNG :10808" to "http://127.0.0.1:10808",
+                            "gproxy :8080" to "http://127.0.0.1:8080",
+                            "Clash :7890" to "http://127.0.0.1:7890",
+                        ).forEach { (label, presetUrl) ->
+                            Chip(
+                                text = label,
+                                on = proxyUrlInput.trim() == presetUrl,
+                                onClick = { proxyUrlInput = presetUrl; proxyTest = null },
+                            )
+                        }
+                    }
+                    Field(
+                        "Proxy URL (e.g. http://127.0.0.1:10808)",
+                        proxyUrlInput,
+                        { proxyUrlInput = it; proxyTest = null },
+                        keyboard = KeyboardType.Uri,
+                    )
+                    Field(
+                        "Bypass hosts (NO_PROXY, optional)",
+                        noProxyInput,
+                        { noProxyInput = it },
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SecondaryButton(
+                            if (isTestingProxy) "Testing…" else "Test",
+                            onClick = {
+                                scope.launch {
+                                    isTestingProxy = true
+                                    val res = repository.testProxy("http", proxyUrlInput.trim())
+                                    if (res.isSuccess) proxyTest = res.getOrNull()
+                                    else repository.reportError(res.exceptionOrNull()?.message ?: "Proxy test failed.")
+                                    isTestingProxy = false
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            enabled = !isTestingProxy && conn is ConnState.Connected && proxyUrlInput.isNotBlank(),
+                        )
+                        PrimaryButton(
+                            if (isSavingProxy) "Saving…" else "Save proxy",
+                            onClick = {
+                                scope.launch {
+                                    isSavingProxy = true
+                                    val res = repository.setProxy("http", proxyUrlInput.trim(), noProxyInput.trim())
+                                    if (res.isSuccess) proxy = res
+                                    else repository.reportError(res.exceptionOrNull()?.message ?: "Failed to save proxy.")
+                                    isSavingProxy = false
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            enabled = !isSavingProxy && conn is ConnState.Connected && proxyUrlInput.isNotBlank(),
+                        )
+                    }
+                } else {
+                    SecondaryButton(
+                        if (isTestingProxy) "Testing…" else "Test connection",
+                        onClick = {
+                            scope.launch {
+                                isTestingProxy = true
+                                val res = repository.testProxy(proxyMode, "")
+                                if (res.isSuccess) proxyTest = res.getOrNull()
+                                else repository.reportError(res.exceptionOrNull()?.message ?: "Connection test failed.")
+                                isTestingProxy = false
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isTestingProxy && conn is ConnState.Connected,
+                    )
+                }
+
+                proxyTest?.let { r ->
+                    Text(
+                        if (r.ok) {
+                            "Reachable · ${r.latencyMs} ms" + (r.statusCode?.let { " (HTTP $it)" } ?: "")
+                        } else {
+                            "Failed (${r.latencyMs} ms): ${r.error ?: "Unable to connect"}"
+                        },
+                        color = if (r.ok) C.GreenPill else C.Red,
+                        fontSize = 13.sp,
+                    )
+                }
+
+                Text(
+                    when (proxyMode) {
+                        "http" -> "Sets HTTP_PROXY and HTTPS_PROXY for AGY to avoid Android TUN buffering. Loopback addresses always bypass; applies from the next turn."
+                        "direct" -> "Strips HTTP proxy environment variables so AGY connects directly via system routing; applies from the next turn."
+                        else -> "Uses the bridge environment and local agy wrapper default proxy if active."
+                    },
+                    color = C.Faint, fontSize = 12.sp, lineHeight = 17.sp,
+                )
+            }
+
             Section("AGY account") {
-                val status = auth?.getOrNull()
+                val status = liveAuth ?: auth?.getOrNull()
                 val activeProvider = status?.provider ?: selectedProvider
                 val capNumber = dailyApiLimitInput.trim().toDoubleOrNull() ?: 0.0
+                val expirySuffix = status?.tokenExpiresAt?.takeIf { it > 0 && !status.needsRelogin }?.let { exp ->
+                    val timeFmt = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(exp))
+                    if (status.autoRenew) " · Session until $timeFmt (auto-renews)" else " · Session until $timeFmt"
+                }.orEmpty()
                 Text(
                     when {
                         conn !is ConnState.Connected -> "Connect to a bridge to see which account AGY uses."
-                        auth == null -> "Checking…"
+                        auth == null && liveAuth == null -> "Checking…"
                         status == null -> auth?.exceptionOrNull()?.message ?: "Couldn't check the login."
+                        status.needsRelogin -> "Google login expired — sign in again" +
+                            (status.renewalError?.let { " ($it)" } ?: "")
                         activeProvider == "hybrid" -> buildString {
                             append("Hybrid (Sub + API)")
                             val googleLabel = status.email ?: if (status.authMethod == "hybrid") "Google signed in" else null
@@ -202,14 +388,17 @@ fun SettingsScreen(repository: Repository, onBack: (() -> Unit)?, onLogin: () ->
                                     append(" API today")
                                 }
                             }
+                            if (googleLabel != null) append(expirySuffix)
                         }
                         !status.loggedIn -> "Not signed in. Connect your Google account or provide a Gemini API key."
                         activeProvider == "gemini" -> "Signed in with Gemini API" + (status.orgName?.let { " · $it" } ?: "")
                         else -> "Signed in" + (status.email?.let { " as $it" } ?: "") +
                             (status.subscriptionType?.let { " · ${it.replaceFirstChar(Char::uppercase)}" }
-                                ?: if (status.authMethod == "google") "" else " · ${status.authMethod}")
+                                ?: if (status.authMethod == "google") "" else " · ${status.authMethod}") +
+                            expirySuffix
                     },
-                    color = if (status?.loggedIn == false) C.Red else C.TextSoft, fontSize = 14.sp,
+                    color = if (status?.loggedIn == false || status?.needsRelogin == true) C.Red else C.TextSoft,
+                    fontSize = 14.sp,
                 )
 
                 Segmented(
@@ -242,10 +431,40 @@ fun SettingsScreen(repository: Repository, onBack: (() -> Unit)?, onLogin: () ->
                 if (selectedProvider == "google" || selectedProvider == "hybrid") {
                     val hasGoogleLogin = status?.email != null || status?.authMethod == "hybrid" ||
                         (status?.loggedIn == true && status.provider == "google")
-                    if (hasGoogleLogin) {
-                        SecondaryButton("Log in with another Google account", onLogin, modifier = Modifier.fillMaxWidth())
+                    if (hasGoogleLogin && !status.needsRelogin) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SecondaryButton(
+                                if (isRenewingAuth) "Renewing…" else "Renew login",
+                                onClick = {
+                                    scope.launch {
+                                        isRenewingAuth = true
+                                        val res = repository.renewAuth()
+                                        if (res.isSuccess) auth = res
+                                        else repository.reportError(res.exceptionOrNull()?.message ?: "Failed to renew login.")
+                                        isRenewingAuth = false
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                enabled = !isRenewingAuth && conn is ConnState.Connected,
+                            )
+                            SecondaryButton("Switch account", onLogin, modifier = Modifier.weight(1f))
+                        }
                     } else {
                         PrimaryButton("Log in to Google subscription", onLogin, modifier = Modifier.fillMaxWidth(), enabled = conn is ConnState.Connected)
+                    }
+                    SwitchRow(
+                        "Auto-renew Google login",
+                        "Proactively refreshes your Google OAuth token before expiry and retries turns that hit a token expiry error.",
+                        status?.autoRenew ?: true,
+                    ) { next ->
+                        if (conn !is ConnState.Connected || isSavingAuth) return@SwitchRow
+                        scope.launch {
+                            isSavingAuth = true
+                            val res = repository.setAutoRenew(next)
+                            if (res.isSuccess) auth = res
+                            else repository.reportError(res.exceptionOrNull()?.message ?: "Failed to update auto-renewal.")
+                            isSavingAuth = false
+                        }
                     }
                     Text(
                         "Opens Google sign-in in your browser so AGY can authenticate your subscription.",
@@ -296,7 +515,7 @@ fun SettingsScreen(repository: Repository, onBack: (() -> Unit)?, onLogin: () ->
                 Text(
                     when (selectedProvider) {
                         "hybrid" -> "Uses your Google subscription first ($0 marginal cost). When subscription quota is full, automatically spills over to Gemini 4 Hydrogen on the Gemini API and switches back once your subscription resets."
-                        "gemini" -> "Tasks run against Google's Gemini API directly (including Gemini 4 Hydrogen & Carbon) using your API key."
+                        "gemini" -> "Tasks run against Google's Gemini API directly using your API key."
                         else -> "Uses your Google subscription only. Tasks pause when your plan's quota window is full."
                     },
                     color = C.Faint, fontSize = 12.sp, lineHeight = 17.sp,
@@ -314,12 +533,83 @@ fun SettingsScreen(repository: Repository, onBack: (() -> Unit)?, onLogin: () ->
             }
 
             Section("Default model") {
-                Segmented(modelLabels, model, { model = it; settings.model = it })
+                val modelOptions = remember(models, model) {
+                    buildList {
+                        add("" to "Default")
+                        models.forEach { m ->
+                            add(m.id to m.shortLabel.ifBlank { m.label.ifBlank { m.id } })
+                        }
+                        if (model.isNotBlank() && UsageText.findModel(model, models) == null) {
+                            add(model to modelLabel(model, models))
+                        }
+                    }
+                }
+                Segmented(modelOptions, model, { picked ->
+                    model = picked
+                    settings.model = picked
+                    val nextEfforts = effortsForModel(picked, models, efforts)
+                    if (effort.isNotEmpty() && nextEfforts.none { it.id.equals(effort, ignoreCase = true) }) {
+                        effort = ""
+                        settings.effort = ""
+                    }
+                })
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (models.isEmpty()) "Connect to the bridge to load models."
+                        else "${models.size} model${if (models.size == 1) "" else "s"} discovered from AGY.",
+                        color = C.Muted,
+                        fontSize = 12.sp,
+                    )
+                    if (conn is ConnState.Connected) {
+                        Text(
+                            if (refreshingModels) "Refreshing…" else "Refresh",
+                            color = if (refreshingModels) C.Muted else C.ClayText,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = !refreshingModels, role = Role.Button) {
+                                    scope.launch {
+                                        refreshingModels = true
+                                        repository.refreshModels()
+                                        refreshingModels = false
+                                    }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                }
             }
 
             Section("Default reasoning effort") {
-                Segmented(effortLabels, effort, { effort = it; settings.effort = it })
-                Text(effortDescription(effort), color = C.Muted, fontSize = 13.sp)
+                val availableEfforts = remember(model, models, efforts) { effortsForModel(model, models, efforts) }
+                val catalogedModel = remember(model, models) { model.isNotBlank() && UsageText.findModel(model, models) != null }
+                if (catalogedModel && availableEfforts.isEmpty()) {
+                    Text(
+                        "${modelLabel(model, models)} uses a fixed reasoning effort.",
+                        color = C.Muted,
+                        fontSize = 13.sp,
+                    )
+                } else {
+                    val effortOptions = remember(availableEfforts, effort) {
+                        buildList {
+                            add("" to "Default")
+                            availableEfforts.forEach { e -> add(e.id to effortLabel(e.id, availableEfforts)) }
+                            if (effort.isNotBlank() && availableEfforts.none { it.id.equals(effort, ignoreCase = true) }) {
+                                add(effort to effortLabel(effort, availableEfforts))
+                            }
+                        }
+                    }
+                    Segmented(effortOptions, effort, { effort = it; settings.effort = it })
+                    val desc = effortDescription(effort)
+                    if (desc.isNotBlank()) {
+                        Text(desc, color = C.Muted, fontSize = 13.sp)
+                    }
+                }
             }
 
             Section("Keep phone awake while AGY works") {
@@ -436,7 +726,14 @@ private fun Section(title: String, content: @Composable () -> Unit) {
 @Composable
 private fun ConnectionLine(state: ConnState) {
     val (text, color) = when (state) {
-        is ConnState.Connected -> "Connected to ${state.host}" to C.GreenPill
+        is ConnState.Connected -> {
+            val label = if (state.engine == "v2") {
+                "Connected to ${state.host} · v2 ACP (${state.transport.uppercase()})"
+            } else {
+                "Connected to ${state.host}"
+            }
+            label to C.GreenPill
+        }
         ConnState.Connecting -> "Connecting…" to C.Muted
         ConnState.Idle -> "Not connected" to C.Muted
         is ConnState.Failed -> state.message to C.Red

@@ -96,10 +96,16 @@ setup_storage() {
   "$BB" chown "$TUID:$TUID" "$CHOME"
   chmod 700 "$CHOME"
   # Termux (an app, under SELinux) can only enter folders labelled as its own data. The rootfs keeps
-  # its system label; Android may reset these on an update, so they're set on every start.
+  # its system label; Android may reset these on an update (or chroot jobs may create entries with
+  # system_data_root_file), so fix the base dir and any mismatched entries inside $CHOME on start.
   chcon "$label" "$BASE"
   # -h: label links themselves; many point to paths that only exist inside the chroot.
-  [ "$(ls -dZ "$CHOME" | "$BB" awk '{print $1}')" = "$label" ] || chcon -hR "$label" "$CHOME" || true
+  [ "$(ls -dZ "$CHOME" | "$BB" awk '{print $1}')" = "$label" ] || chcon -h "$label" "$CHOME" || true
+  for entry in "$CHOME" "$CHOME"/* "$CHOME"/.[!.]* "$CHOME"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    [ "$entry" = "$TERMUX_HOME" ] && continue
+    [ "$(ls -dZ "$entry" 2>/dev/null | "$BB" awk '{print $1}')" = "$label" ] || chcon -hR "$label" "$entry" || true
+  done
   share_projects "$label"
   if [ ! -e "$TERMUX_HOME/chroot" ] && [ ! -L "$TERMUX_HOME/chroot" ]; then
     ln -s "$CHOME" "$TERMUX_HOME/chroot"

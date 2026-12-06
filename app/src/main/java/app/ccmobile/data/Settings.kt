@@ -38,14 +38,37 @@ class Settings(
         get() = prefs.getString("dailyApiLimitUsd", "")!!
         set(v) = prefs.edit { putString("dailyApiLimitUsd", v) }
 
-    /** Model alias passed to `--model`, or blank for the CLI's default. */
+    /** Outbound proxy mode for AGY: "auto", "http", or "direct". */
+    var proxyMode: String
+        get() = prefs.getString("proxyMode", "auto")!!
+        set(v) = prefs.edit { putString("proxyMode", v) }
+
+    /** Explicit HTTP/SOCKS proxy URL when proxyMode == "http" (e.g. http://127.0.0.1:10808). */
+    var proxyUrl: String
+        get() = prefs.getString("proxyUrl", "")!!
+        set(v) = prefs.edit { putString("proxyUrl", v) }
+
+    /** Comma-separated bypass hosts passed via NO_PROXY (loopback is always included). */
+    var noProxy: String
+        get() = prefs.getString("noProxy", "")!!
+        set(v) = prefs.edit { putString("noProxy", v) }
+
+    /** Model ID passed to `--model`, or blank for the CLI's default. */
     var model: String
         get() = prefs.getString("model", "")!!
         set(v) = prefs.edit { putString("model", v) }
-    /** Reasoning effort passed to `--effort` (low, medium, high), or blank for the model's default. */
+    /** Reasoning effort passed to `--effort`, or blank for the model's default. */
     var effort: String
         get() = prefs.getString("effort", "")!!
         set(v) = prefs.edit { putString("effort", v) }
+    /** Cached JSON array of discovered [ModelInfo] entries from the bridge. */
+    var cachedModelsJson: String
+        get() = prefs.getString("cachedModelsJson", "")!!
+        set(v) = prefs.edit { putString("cachedModelsJson", v) }
+    /** Cached JSON array of discovered [EffortOption] entries from the bridge. */
+    var cachedEffortsJson: String
+        get() = prefs.getString("cachedEffortsJson", "")!!
+        set(v) = prefs.edit { putString("cachedEffortsJson", v) }
     /** Whether new tasks continue by themselves once a usage limit resets. */
     var autoContinue: Boolean
         get() = prefs.getBoolean("autoContinue", false)

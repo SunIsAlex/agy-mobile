@@ -55,6 +55,7 @@ import app.ccmobile.data.ConnState
 import app.ccmobile.data.DayUsage
 import app.ccmobile.data.LimitWindow
 import app.ccmobile.data.Limits
+import app.ccmobile.data.ModelInfo
 import app.ccmobile.data.Repository
 import app.ccmobile.data.SessionSummary
 import app.ccmobile.data.Usage
@@ -76,6 +77,7 @@ import kotlin.math.pow
 fun UsageScreen(repository: Repository, onBack: () -> Unit) {
     val limits by repository.limits.collectAsStateWithLifecycle()
     val sessions by repository.sessions.collectAsStateWithLifecycle()
+    val models by repository.models.collectAsStateWithLifecycle()
     val usageTick by repository.usageTick.collectAsStateWithLifecycle()
     val conn by repository.client.state.collectAsStateWithLifecycle()
     val connected = conn is ConnState.Connected
@@ -180,7 +182,7 @@ fun UsageScreen(repository: Repository, onBack: () -> Unit) {
 
             if (liveSessions.isNotEmpty()) {
                 UsageSection(if (anyActive) "Live task usage" else "Recent task usage") {
-                    LiveSessionsCard(liveSessions, limits)
+                    LiveSessionsCard(liveSessions, limits, models)
                 }
             }
 
@@ -197,19 +199,19 @@ fun UsageScreen(repository: Repository, onBack: () -> Unit) {
 
             usage?.takeIf { it.projects.isNotEmpty() }?.let { u ->
                 UsageSection("By project") { ShareList(u.projects) { projectName(it) } }
-                UsageSection("By model") { ShareList(u.models) { UsageText.modelName(it) } }
+                UsageSection("By model") { ShareList(u.models) { UsageText.modelName(it, models) } }
             }
         }
     }
 }
 
 @Composable
-private fun LiveSessionsCard(sessions: List<SessionSummary>, limits: Limits?) {
+private fun LiveSessionsCard(sessions: List<SessionSummary>, limits: Limits?, models: List<ModelInfo>) {
     UsageCard {
         sessions.forEachIndexed { i, s ->
             if (i > 0) HorizontalDivider(color = C.Border)
             val effectiveId = s.effectiveModel?.takeIf { it.isNotBlank() } ?: s.model
-            val modelLabel = (effectiveId?.let(UsageText::modelName) ?: "Default model") +
+            val modelLabel = (effectiveId?.let { UsageText.modelName(it, models) } ?: "Default model") +
                 if (s.billing == "api") " (API)" else ""
             val win = limits?.windows?.let { UsageText.windowForModel(s.model, it) }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

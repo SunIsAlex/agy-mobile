@@ -28,39 +28,39 @@ data class Palette(
     val hunkBg: Color, val contextMark: Color,
 )
 
-/** The design canvas palette: warm slate ground, clay accent. */
+/** Google Antigravity Desktop dark palette: deep cool charcoal ground (#121317), elevated #18191D surfaces, Antigravity blue accent. */
 val DarkPalette = Palette(
     dark = true,
-    bg = Color(0xFF141413), surface = Color(0xFF1F1E1C), surface2 = Color(0xFF2A2926), surface3 = Color(0xFF34332F),
-    card = Color(0xFF1B1A18), code = Color(0xFF111110),
-    border = Color(0xFF2C2B28), borderStrong = Color(0xFF45433E), divider = Color(0xFF242320),
-    text = Color(0xFFF0EEE6), textSoft = Color(0xFFD6D3C9), muted = Color(0xFFA8A59B), faint = Color(0xFF8F8C83),
-    clay = Color(0xFFD97757), onClay = Color(0xFF141413), clayText = Color(0xFFE8A283), clayBg = Color(0xFF3A2A22), clayPill = Color(0xFFF0B79C),
-    permBg = Color(0xFF221F1C), permBorder = Color(0xFF5A3A2C),
-    green = Color(0xFF8FC78D), greenBg = Color(0xFF1F3021), greenPill = Color(0xFFA9D9A7),
-    red = Color(0xFFEC9486), amber = Color(0xFFFAB219), amberBg = Color(0xFF3A3020),
-    addBg = Color(0xFF1C3320), addText = Color(0xFFC6E8C4), addMark = Color(0xFF7FAE7D),
-    delBg = Color(0xFF3A1F1C), delText = Color(0xFFF2C2BA), delMark = Color(0xFFB87A70),
-    hunkBg = Color(0xFF191917), contextMark = Color(0xFF6F6C64),
+    bg = Color(0xFF121317), surface = Color(0xFF18191D), surface2 = Color(0xFF212329), surface3 = Color(0xFF2D3038),
+    card = Color(0xFF16171B), code = Color(0xFF0D0E11),
+    border = Color(0xFF262830), borderStrong = Color(0xFF3A3E4A), divider = Color(0xFF20222A),
+    text = Color(0xFFF0F2F7), textSoft = Color(0xFFD2D6DF), muted = Color(0xFF969CA8), faint = Color(0xFF707684),
+    clay = Color(0xFF4C8DF6), onClay = Color(0xFF0C121E), clayText = Color(0xFF8AB4F8), clayBg = Color(0xFF1C2B45), clayPill = Color(0xFFA8C7FA),
+    permBg = Color(0xFF171C27), permBorder = Color(0xFF2E446E),
+    green = Color(0xFF6DD58C), greenBg = Color(0xFF152A1D), greenPill = Color(0xFF9DE6B1),
+    red = Color(0xFFF28B82), amber = Color(0xFFFDD663), amberBg = Color(0xFF2E2614),
+    addBg = Color(0xFF142A1B), addText = Color(0xFFC4EED0), addMark = Color(0xFF6DD58C),
+    delBg = Color(0xFF321A1B), delText = Color(0xFFF9DEDC), delMark = Color(0xFFF28B82),
+    hunkBg = Color(0xFF171920), contextMark = Color(0xFF687080),
 )
 
 /**
- * The same warm palette on paper: ivory ground, clay accent. Accents and status colors are darker
- * than in dark mode so text in them stays readable on a light background.
+ * Google Antigravity Desktop light palette: cool white canvas (#F8F9FC), crisp #FFFFFF cards,
+ * #121317 midnight ink, and Google Antigravity blue accents.
  */
 val LightPalette = Palette(
     dark = false,
-    bg = Color(0xFFFAF9F5), surface = Color(0xFFF0EEE6), surface2 = Color(0xFFE8E6DC), surface3 = Color(0xFFDEDBD0),
-    card = Color(0xFFFFFFFF), code = Color(0xFFF3F1EA),
-    border = Color(0xFFE5E2D8), borderStrong = Color(0xFFC9C5B9), divider = Color(0xFFEAE7DE),
-    text = Color(0xFF1F1E1D), textSoft = Color(0xFF3D3C38), muted = Color(0xFF686760), faint = Color(0xFF75736B),
-    clay = Color(0xFFB5552F), onClay = Color(0xFFFFFFFF), clayText = Color(0xFFA9512F), clayBg = Color(0xFFF7E4DB), clayPill = Color(0xFF94401F),
-    permBg = Color(0xFFFCF4EF), permBorder = Color(0xFFE8C2AF),
-    green = Color(0xFF2F7A2E), greenBg = Color(0xFFE2F1E0), greenPill = Color(0xFF2A6628),
-    red = Color(0xFFB5402E), amber = Color(0xFF8F5B08), amberBg = Color(0xFFF8EBD1),
-    addBg = Color(0xFFE3F3E1), addText = Color(0xFF1D5A1B), addMark = Color(0xFF4E8E4B),
-    delBg = Color(0xFFFAE3DF), delText = Color(0xFF8C2A1C), delMark = Color(0xFFB0574A),
-    hunkBg = Color(0xFFEFEDE6), contextMark = Color(0xFFA19E95),
+    bg = Color(0xFFF8F9FC), surface = Color(0xFFF0F2F7), surface2 = Color(0xFFE1E6EC), surface3 = Color(0xFFCDD4DC),
+    card = Color(0xFFFFFFFF), code = Color(0xFFF1F4F8),
+    border = Color(0xFFE1E6EC), borderStrong = Color(0xFFBDC5D0), divider = Color(0xFFE6EAF0),
+    text = Color(0xFF121317), textSoft = Color(0xFF2E3036), muted = Color(0xFF45474D), faint = Color(0xFF6A707C),
+    clay = Color(0xFF1A73E8), onClay = Color(0xFFFFFFFF), clayText = Color(0xFF1A73E8), clayBg = Color(0xFFE8F0FE), clayPill = Color(0xFF174EA6),
+    permBg = Color(0xFFF3F7FE), permBorder = Color(0xFFBFD4FA),
+    green = Color(0xFF188038), greenBg = Color(0xFFE6F4EA), greenPill = Color(0xFF137333),
+    red = Color(0xFFC5221F), amber = Color(0xFFB06000), amberBg = Color(0xFFFEF7E0),
+    addBg = Color(0xFFE6F4EA), addText = Color(0xFF0D652D), addMark = Color(0xFF34A853),
+    delBg = Color(0xFFFCE8E6), delText = Color(0xFFA50E0E), delMark = Color(0xFFEA4335),
+    hunkBg = Color(0xFFEDF1F7), contextMark = Color(0xFF8C93A0),
 )
 
 /**
@@ -119,7 +119,7 @@ fun applyTheme(theme: String, configuration: Configuration) {
     }
 }
 
-val Serif = FontFamily.Serif
+val Serif = FontFamily.SansSerif
 val Mono = FontFamily.Monospace
 
 @Composable

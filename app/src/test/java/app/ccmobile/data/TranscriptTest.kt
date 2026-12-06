@@ -230,4 +230,70 @@ class TranscriptTest {
         assertTrue(netEnd.error)
         assertEquals("Stopped: Network error reaching model API (unexpected EOF)", netEnd.text)
     }
+
+    @Test
+    fun swarmToolsFormattingAndSessionSummary() {
+        assertEquals("add parser gemini-4-hydrogen", ToolText.summary("swarm", msg("""{"action":"add","name":"parser","model":"gemini-4-hydrogen"}""")))
+        assertEquals("#ui: Finished panel", ToolText.summary("post_message", msg("""{"channel":"ui","text":"Finished panel"}""")))
+        assertEquals("#parser · since #4", ToolText.summary("read_board", msg("""{"channel":"parser","since":4}""")))
+        assertEquals("waiting since #7", ToolText.summary("swarm_wait", msg("""{"since":7}""")))
+
+        val summary = json.decodeFromString(
+            SessionSummary.serializer(),
+            """{"id":"s1","cwd":"/w","title":"T","status":"idle","swarm":{"active":true,"working":2,"waiting":1,"title":"Build UI","head":5,"members":[{"name":"coordinator","role":"coordinator","status":"waiting"},{"name":"ui","role":"worker","status":"working","activity":"Editing SessionScreen.kt"}]}}""",
+        )
+        assertTrue(summary.isOpen)
+        assertEquals("Build UI", summary.swarm?.title)
+        assertEquals(2, summary.swarm?.working)
+    }
+
+    @Test
+    fun deduplicatesIdleExitTurnAssistantAndResult() {
+        val t = Transcript("s", "Task")
+        // 1. Single-step turn followed by duplicate turn-* assistant and duplicate result from idle-exit SIGTERM
+        t.apply(msg("""{"type":"user","message":{"role":"user","content":"Question 1"},"local":true}"""))
+        t.apply(msg("""{"type":"assistant","uuid":"step-180","message":{"role":"assistant","content":[{"type":"text","text":"Answer 1"}],"usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":0,"thinking_tokens":5}}}"""))
+        t.apply(msg("""{"type":"result","subtype":"success","is_error":false,"duration_ms":24653,"result":"Answer 1","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":0,"thinking_tokens":5}}"""))
+        t.apply(msg("""{"type":"assistant","uuid":"turn-1795306745222","message":{"role":"assistant","content":[{"type":"text","text":"Answer 1"}],"usage":{"input_tokens":595726,"output_tokens":105871,"cache_read_input_tokens":9349588,"thinking_tokens":60132}}}"""))
+        t.apply(msg("""{"type":"result","subtype":"success","is_error":false,"duration_ms":124794187,"result":"Answer 1","usage":{"input_tokens":595726,"output_tokens":105871,"cache_read_input_tokens":9349588,"thinking_tokens":60132}}"""))
+
+        val afterSingle = t.snapshot()
+        assertEquals(1, afterSingle.filterIsInstance<AssistantItem>().size)
+        assertEquals(1, afterSingle.filterIsInstance<TurnEndItem>().size)
+        assertEquals("Done · 25s · 25 out · 100 in", afterSingle.filterIsInstance<TurnEndItem>().single().text)
+
+        // 2. Multi-step turn where result.result differs from step-168, followed by duplicate turn-* echoing result.result
+        t.apply(msg("""{"type":"user","message":{"role":"user","content":"Question 2"},"local":true}"""))
+        t.apply(msg("""{"type":"assistant","uuid":"step-168","message":{"role":"assistant","content":[{"type":"text","text":"Final part"}],"usage":{"input_tokens":200,"output_tokens":40,"cache_read_input_tokens":0,"thinking_tokens":10}}}"""))
+        t.apply(msg("""{"type":"result","subtype":"success","is_error":false,"duration_ms":12000,"result":"Full summary across steps"}"""))
+        t.apply(msg("""{"type":"assistant","uuid":"turn-1795306431132","message":{"role":"assistant","content":[{"type":"text","text":"Full summary across steps"}],"usage":{"input_tokens":583081,"output_tokens":101874,"cache_read_input_tokens":8313285,"thinking_tokens":57970}}}"""))
+        t.apply(msg("""{"type":"result","subtype":"success","is_error":false,"duration_ms":124480113,"result":"Full summary across steps"}"""))
+
+        val afterMulti = t.snapshot()
+        assertEquals(2, afterMulti.filterIsInstance<AssistantItem>().size)
+        assertEquals(2, afterMulti.filterIsInstance<TurnEndItem>().size)
+        assertEquals("Final part", afterMulti.filterIsInstance<AssistantItem>()[1].text)
+
+        // 3. Subsequent real turn still renders normally even if text happens to repeat
+        t.apply(msg("""{"type":"user","message":{"role":"user","content":"Repeat please"},"local":true}"""))
+        t.apply(msg("""{"type":"assistant","uuid":"step-181","message":{"role":"assistant","content":[{"type":"text","text":"Answer 1"}]}}"""))
+        t.apply(msg("""{"type":"result","subtype":"success","is_error":false,"duration_ms":3000,"result":"Answer 1"}"""))
+        val afterThird = t.snapshot()
+        assertEquals(3, afterThird.filterIsInstance<AssistantItem>().size)
+        assertEquals(3, afterThird.filterIsInstance<TurnEndItem>().size)
+    }
+
+    @Test
+    fun authStatusAutoRenewalFieldsDecode() {
+        val status = json.decodeFromString(
+            AuthStatus.serializer(),
+            """{"loggedIn":true,"email":"u@example.com","provider":"google","autoRenew":true,"tokenExpiresAt":1800003600000,"lastRenewedAt":1800000000000,"needsRelogin":true,"renewalError":"invalid_grant"}""",
+        )
+        assertTrue(status.loggedIn)
+        assertTrue(status.autoRenew)
+        assertEquals(1800003600000L, status.tokenExpiresAt)
+        assertEquals(1800000000000L, status.lastRenewedAt)
+        assertTrue(status.needsRelogin)
+        assertEquals("invalid_grant", status.renewalError)
+    }
 }

@@ -153,9 +153,10 @@ class BridgeService : LifecycleService() {
                 Notifier.cancelFinished(this, session.id) // an earlier "Finished" is out of date now
                 System.currentTimeMillis()
             }
-            // Session events arrive with every message; only repost when the text changes,
+            // Session events arrive with every message; only repost when the text or steps change,
             // since Android drops updates that come faster than a few a second.
-            val shows = listOf(session.title, session.status, session.lastActivity)
+            val stepSig = session.steps.joinToString("\n") { "${it.status}:${it.title}" }
+            val shows = listOf(session.title, session.status, session.lastActivity, stepSig)
             if (posted.put(session.id, shows) != shows) Notifier.showWorking(this, session, since)
         }
     }

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -134,7 +135,7 @@ test('bridge runs a session through a permission round-trip', async () => {
     const repos = await c.next((m) => m.ev === 'repos');
     assert.deepEqual(repos.repos.map((r) => [r.name, r.branch]), [['demo', 'main']]);
 
-    c.send({ op: 'mkdir', ref: 10, name: 'work/fresh' });
+    c.send({ op: 'mkdir', ref: 10, name: 'work/fresh', git: true });
     const made = await c.next((m) => m.ev === 'repos' && m.ref === 10);
     assert.equal(made.created, path.join(tmp, 'repos', 'work', 'fresh'));
     assert.ok(fs.existsSync(path.join(made.created, '.git')));
@@ -1336,11 +1337,17 @@ test('AGY native stream-json protocol: init, step_update, result, usage limits, 
     // 6. Test built-in slash command (/models) executed via one-shot print mode
     c.send({ op: 'send', sid: session.id, text: '/models' });
     const slashReply = await c.next((m) => m.ev === 'cli' && m.sid === session.id && m.msg.type === 'assistant' && /gemini-4-argon/.test(m.msg.message.content[0]?.text ?? ''));
+    assert.match(slashReply.msg.message.content[0].text, /gemini-4-neon/);
+    assert.match(slashReply.msg.message.content[0].text, /gemini-pro-orchestrator-neon/);
     assert.match(slashReply.msg.message.content[0].text, /gemini-4-carbon/);
     assert.match(slashReply.msg.message.content[0].text, /gemini-3\.8-flash/);
     await c.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.status === 'idle');
 
-    // 7. Change model in the same session and send another prompt
+    // 7. Change model via /model aliases (neon, orchestrator) and explicit model op, then send another prompt
+    c.send({ op: 'send', sid: session.id, text: '/model neon' });
+    await c.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.model === 'gemini-4-neon');
+    c.send({ op: 'send', sid: session.id, text: '/model orchestrator' });
+    await c.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.model === 'gemini-pro-orchestrator-neon');
     c.send({ op: 'model', sid: session.id, model: 'claude-opus-5-5' });
     const updatedSession = (await c.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.model === 'claude-opus-5-5')).session;
     c.send({ op: 'send', sid: session.id, text: 'hello with opus' });
@@ -1383,14 +1390,25 @@ test('AGY native stream-json protocol: init, step_update, result, usage limits, 
     const idleAfterUnblock = (await c.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.status === 'idle')).session;
     assert.equal(idleAfterUnblock.status, 'idle');
 
-    // 10. Gemini 4 Carbon that AGY's sign-in cannot select gets an explanation, not a silent fallback
-    c.send({ op: 'start', ref: 15, cwd: repo, prompt: 'use carbon', model: 'gemini-4-carbon' });
-    const carbon = (await c.next((m) => m.ev === 'started' && m.ref === 15)).session;
+    // 10. Gemini 4 Carbon runs directly on Google Pro subscription via OAuth, and explains if the plan lacks it
+    c.send({ op: 'start', ref: 15, cwd: repo, prompt: 'carbon-sub-check', model: 'gemini-4-carbon' });
+    const carbonOk = (await c.next((m) => m.ev === 'started' && m.ref === 15)).session;
+    assert.equal(carbonOk.billing, 'sub');
+    const carbonReply = await c.next((m) => m.ev === 'cli' && m.sid === carbonOk.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text' && b.text.includes('[via:sub:gemini-4-carbon]')));
+    assert.ok(carbonReply);
+    const carbonIdle = (await c.next((m) => m.ev === 'session' && m.session.id === carbonOk.id && m.session.status === 'idle')).session;
+    assert.equal(carbonIdle.billing, 'sub');
+    assert.equal(carbonIdle.costUsd, 0);
+
+    fs.writeFileSync(path.join(agyDir, 'fake-no-sub-carbon'), '1');
+    c.send({ op: 'start', ref: 16, cwd: repo, prompt: 'use carbon', model: 'gemini-4-carbon' });
+    const carbon = (await c.next((m) => m.ev === 'started' && m.ref === 16)).session;
     const carbonNote = await c.next((m) => m.ev === 'cli' && m.sid === carbon.id && m.msg.type === 'bridge' && m.msg.subtype === 'note' && /Carbon/.test(m.msg.message));
-    assert.match(carbonNote.msg.message, /Application Default Credentials/);
+    assert.match(carbonNote.msg.message, /not available on this Google subscription plan/i);
     const carbonErr = await c.next((m) => m.ev === 'cli' && m.sid === carbon.id && m.msg.type === 'bridge' && m.msg.subtype === 'error');
     assert.match(carbonErr.msg.message, /agy exited/);
     await c.next((m) => m.ev === 'session' && m.session.id === carbon.id && m.session.status === 'error');
+    fs.rmSync(path.join(agyDir, 'fake-no-sub-carbon'), { force: true });
 
     c.end();
   } finally {
@@ -1525,7 +1543,7 @@ test('AGY provider switching without OAuth token, GENERIC brain sync, read_file 
     c.send({ op: 'start', ref: 9, cwd: repo, prompt: 'fallback-response-only' });
     const fbSession = (await c.next((m) => m.ev === 'started' && m.ref === 9)).session;
     const fbIdle = (await c.next((m) => m.ev === 'session' && m.session.id === fbSession.id && m.session.status === 'idle')).session;
-    assert.equal(fbIdle.outputTokens, 40);
+    assert.equal(fbIdle.outputTokens, 50);
     assert.equal(fbIdle.inputTokens, 100);
     assert.equal(fbIdle.cacheReadTokens, 50);
 
@@ -1625,7 +1643,7 @@ test('Hybrid (Sub -> API 4 Hydrogen -> Sub) mode, API key isolation, explicit ge
     assert.equal(hybAuth.maskedGeminiKey, 'AIza...3456');
     assert.equal(hybAuth.dailyApiLimitUsd, 0.02);
 
-    // 3a. Explicit gemini-4-hydrogen session uses Google Subscription first ($0 marginal cost, supports xhigh)
+    // 3a. Explicit gemini-4-hydrogen and gemini-4-neon sessions use Google Subscription first ($0 marginal cost, supports xhigh)
     c.send({ op: 'start', ref: 2, cwd: repo, prompt: 'hydrogen-sub', model: 'gemini-4-hydrogen', effort: 'xhigh' });
     const h4SubSess = (await c.next((m) => m.ev === 'started' && m.ref === 2)).session;
     const h4SubReply = await c.next((m) => m.ev === 'cli' && m.sid === h4SubSess.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text'));
@@ -1634,6 +1652,25 @@ test('Hybrid (Sub -> API 4 Hydrogen -> Sub) mode, API key isolation, explicit ge
     const h4SubIdle = (await c.next((m) => m.ev === 'session' && m.session.id === h4SubSess.id && m.session.status === 'idle')).session;
     assert.equal(h4SubIdle.billing, 'sub');
     assert.equal(h4SubIdle.costUsd, 0);
+
+    c.send({ op: 'start', ref: 20, cwd: repo, prompt: 'neon-sub', model: 'gemini-4-neon', effort: 'xhigh' });
+    const n4SubSess = (await c.next((m) => m.ev === 'started' && m.ref === 20)).session;
+    const n4SubReply = await c.next((m) => m.ev === 'cli' && m.sid === n4SubSess.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text'));
+    assert.match(n4SubReply.msg.message.content[0].text, /\[via:sub:gemini-4-neon\]/);
+    assert.match(n4SubReply.msg.message.content[0].text, /\[effort: xhigh\]/);
+    const n4SubIdle = (await c.next((m) => m.ev === 'session' && m.session.id === n4SubSess.id && m.session.status === 'idle')).session;
+    assert.equal(n4SubIdle.billing, 'sub');
+    assert.equal(n4SubIdle.costUsd, 0);
+
+    // Orchestrator (Neon) does not accept --effort; bridge omits --effort even when effort is requested
+    c.send({ op: 'start', ref: 201, cwd: repo, prompt: 'orchestrator-sub', model: 'gemini-pro-orchestrator-neon', effort: 'high' });
+    const orchSubSess = (await c.next((m) => m.ev === 'started' && m.ref === 201)).session;
+    const orchSubReply = await c.next((m) => m.ev === 'cli' && m.sid === orchSubSess.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text'));
+    assert.match(orchSubReply.msg.message.content[0].text, /\[via:sub:gemini-pro-orchestrator-neon\]/);
+    assert.doesNotMatch(orchSubReply.msg.message.content[0].text, /\[effort:/);
+    const orchSubIdle = (await c.next((m) => m.ev === 'session' && m.session.id === orchSubSess.id && m.session.status === 'idle')).session;
+    assert.equal(orchSubIdle.billing, 'sub');
+    assert.equal(orchSubIdle.costUsd, 0);
 
     // 3b. If a subscription tier lacks gemini-4-hydrogen, Hybrid mode automatically falls back to Gemini API + local gateway
     fs.writeFileSync(path.join(agyDir, 'fake-no-sub-hydrogen'), '1');
@@ -2158,6 +2195,966 @@ test('background task completion recovers reliably from Doze/HTTP2 wakeup failur
     const s2Idle = (await c.next((m) => m.ev === 'session' && m.session.id === s2.id && m.session.status === 'idle')).session;
     assert.equal(s2Idle.status, 'idle');
 
+    c.end();
+  } finally {
+    await stopAll(bridge, stateDir);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test('Hybrid mode returns to Google subscription when switching from an exhausted 3p model to gemini-4-hydrogen and heals stale spillover on restart', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-'));
+  const stateDir = path.join(tmp, 'state');
+  const agyDir = path.join(tmp, 'agy-data');
+  const repo = path.join(tmp, 'repos', 'bucket-switch');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(agyDir, { recursive: true });
+
+  const claims = Buffer.from(JSON.stringify({ email: 'hybrid@antigravity.dev', name: 'Hybrid User' })).toString('base64url');
+  fs.writeFileSync(path.join(agyDir, 'antigravity-oauth-token'), JSON.stringify({
+    token: { access_token: 'ya29.hybrid', refresh_token: '1//hybrid' },
+    auth_method: 'consumer',
+    id_token: `eyJhbGciOiJSUzI1NiJ9.${claims}.sig`,
+  }));
+  fs.writeFileSync(path.join(stateDir, 'gemini-api-key'), 'AIzaSyBucketTest123456\n');
+  fs.writeFileSync(path.join(stateDir, 'auth-provider'), 'hybrid\n');
+
+  const futureResetMs = Date.now() + 4 * 3600_000;
+  const futureResetIso = new Date(futureResetMs).toISOString();
+  fs.writeFileSync(path.join(stateDir, 'limits.json'), JSON.stringify({
+    status: 'allowed',
+    windows: [
+      { id: '3p-5h', utilization: 0.5, resetsAt: futureResetMs },
+      { id: 'gemini-5h', utilization: 0.06, resetsAt: futureResetMs },
+      { id: 'gemini-weekly', utilization: 0.14, resetsAt: futureResetMs },
+    ],
+    updatedAt: Date.now(),
+  }));
+  fs.writeFileSync(path.join(agyDir, 'fake-usage.json'), JSON.stringify({
+    status: 'SUCCESS',
+    response: 'Usage limits',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [{
+          buckets: [
+            { id: '3p-5h', remaining_fraction: 0.5, reset_time: futureResetIso },
+            { id: 'gemini-5h', remaining_fraction: 0.94, reset_time: futureResetIso },
+            { id: 'gemini-weekly', remaining_fraction: 0.86, reset_time: futureResetIso },
+          ],
+        }],
+      },
+    },
+  }));
+  fs.writeFileSync(path.join(agyDir, 'fake-sub-limit'), 'claude-');
+
+  // Seed a legacy persisted session (without hybridSpilloverBucket) already switched back to gemini-4-hydrogen.
+  const staleId = '11111111-1111-4111-8111-111111111111';
+  const sessDir = path.join(stateDir, 'sessions');
+  fs.mkdirSync(sessDir, { recursive: true });
+  fs.writeFileSync(path.join(sessDir, `${staleId}.json`), JSON.stringify({
+    id: staleId,
+    cwd: repo,
+    title: 'Stale spillover session',
+    status: 'idle',
+    model: 'gemini-4-hydrogen',
+    effectiveModel: 'gemini-4-hydrogen',
+    billing: 'api',
+    hybridSpilloverUntil: futureResetMs,
+    started: true,
+    updatedAt: Date.now(),
+  }));
+  fs.writeFileSync(path.join(sessDir, `${staleId}.jsonl`), '');
+
+  const port = await freePort();
+  const bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, {
+    CCM_LEGACY_PROTO: '0',
+    FAKE_AGY_STREAM: '1',
+    FAKE_AGY_USAGE: '1',
+  });
+  const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+  const c = connect(port);
+  try {
+    c.send({ op: 'hello', token });
+    await c.next((m) => m.ev === 'hello');
+    const sessionsEv = await c.next((m) => m.ev === 'sessions');
+    const healed = sessionsEv.sessions.find((s) => s.id === staleId);
+    assert.ok(healed);
+    assert.equal(healed.billing, 'sub');
+
+    // Start on claude-opus-5-5 -> 3p hits rate limit while gemini-5h still has quota -> falls back to Google Subscription (gemini-4-hydrogen) at $0 API cost!
+    fs.writeFileSync(path.join(agyDir, 'fake-usage.json'), JSON.stringify({
+      status: 'SUCCESS',
+      response: 'Usage limits',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [{
+            buckets: [
+              { id: '3p-5h', remaining_fraction: 0.0, reset_time: futureResetIso },
+              { id: 'gemini-5h', remaining_fraction: 0.94, reset_time: futureResetIso },
+              { id: 'gemini-weekly', remaining_fraction: 0.86, reset_time: futureResetIso },
+            ],
+          }],
+        },
+      },
+    }));
+    c.send({ op: 'start', ref: 1, cwd: repo, prompt: 'hybrid-opus-turn-1', model: 'claude-opus-5-5' });
+    const s = (await c.next((m) => m.ev === 'started' && m.ref === 1)).session;
+    await c.next((m) => m.ev === 'cli' && m.sid === s.id && m.msg.type === 'bridge' && m.msg.subtype === 'note' && m.msg.message.includes('Google Subscription (Gemini 4 Hydrogen)'));
+    const hSubReply = await c.next((m) => m.ev === 'cli' && m.sid === s.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text' && b.text.includes('hybrid-opus-turn-1')));
+    assert.match(hSubReply.msg.message.content[0].text, /\[via:sub:gemini-4-hydrogen\]/);
+    const subFallbackIdle = (await c.next((m) => m.ev === 'session' && m.session.id === s.id && m.session.status === 'idle')).session;
+    assert.equal(subFallbackIdle.billing, 'sub');
+    assert.equal(subFallbackIdle.effectiveModel, 'gemini-4-hydrogen');
+    assert.equal(subFallbackIdle.costUsd, 0);
+
+    // Now gemini-4-hydrogen subscription ALSO runs out -> spills over to Gemini API (gemini-4-hydrogen).
+    fs.writeFileSync(path.join(agyDir, 'fake-sub-limit'), '1');
+    fs.writeFileSync(path.join(agyDir, 'fake-usage.json'), JSON.stringify({
+      status: 'SUCCESS',
+      response: 'Usage limits',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [{
+            buckets: [
+              { id: '3p-5h', remaining_fraction: 0.0, reset_time: futureResetIso },
+              { id: 'gemini-5h', remaining_fraction: 0.0, reset_time: futureResetIso },
+              { id: 'gemini-weekly', remaining_fraction: 0.0, reset_time: futureResetIso },
+            ],
+          }],
+        },
+      },
+    }));
+    const t2At = Date.now();
+    c.send({ op: 'send', sid: s.id, text: 'hybrid-api-turn-2' });
+    await c.next((m) => m.ev === 'cli' && m.sid === s.id && m.msg.type === 'bridge' && m.msg.subtype === 'note' && m.msg.message.includes('continuing on Gemini API'));
+    const apiReply = await c.next((m) => m.ev === 'cli' && m.sid === s.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text' && b.text.includes('hybrid-api-turn-2')));
+    assert.match(apiReply.msg.message.content[0].text, /\[via:api:gemini-4-hydrogen\]/);
+    const apiIdle = (await c.next((m) => m.ev === 'session' && m.session.id === s.id && m.session.status === 'idle' && m.session.updatedAt >= t2At)).session;
+    assert.equal(apiIdle.billing, 'api');
+    const apiCostAfterSpillover = apiIdle.costUsd;
+    assert.ok(apiCostAfterSpillover > 0);
+
+    // Gemini-5h resets while 3p-5h stays exhausted -> returns from API to Google Subscription (gemini-4-hydrogen).
+    fs.writeFileSync(path.join(agyDir, 'fake-sub-limit'), 'claude-');
+    fs.writeFileSync(path.join(agyDir, 'fake-usage.json'), JSON.stringify({
+      status: 'SUCCESS',
+      response: 'Usage limits',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [{
+            buckets: [
+              { id: '3p-5h', remaining_fraction: 0.0, reset_time: futureResetIso },
+              { id: 'gemini-5h', remaining_fraction: 0.94, reset_time: futureResetIso },
+              { id: 'gemini-weekly', remaining_fraction: 0.86, reset_time: futureResetIso },
+            ],
+          }],
+        },
+      },
+    }));
+    c.send({ op: 'usage', ref: 2, days: 7 });
+    await c.next((m) => m.ev === 'usage' && m.ref === 2);
+
+    const t3At = Date.now();
+    c.send({ op: 'send', sid: s.id, text: 'hybrid-sub-turn-3' });
+    const h3Reply = await c.next((m) => m.ev === 'cli' && m.sid === s.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text' && b.text.includes('hybrid-sub-turn-3')));
+    assert.match(h3Reply.msg.message.content[0].text, /\[via:sub:gemini-4-hydrogen\]/);
+    const subIdle3 = (await c.next((m) => m.ev === 'session' && m.session.id === s.id && m.session.status === 'idle' && m.session.updatedAt >= t3At)).session;
+    assert.equal(subIdle3.billing, 'sub');
+    assert.equal(subIdle3.effectiveModel, 'gemini-4-hydrogen');
+    assert.equal(subIdle3.costUsd, apiCostAfterSpillover);
+
+    // 3p-5h also resets -> returns all the way back to claude-opus-5-5 on Google subscription!
+    fs.rmSync(path.join(agyDir, 'fake-sub-limit'), { force: true });
+    fs.writeFileSync(path.join(agyDir, 'fake-usage.json'), JSON.stringify({
+      status: 'SUCCESS',
+      response: 'Usage limits',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [{
+            buckets: [
+              { id: '3p-5h', remaining_fraction: 0.90, reset_time: futureResetIso },
+              { id: 'gemini-5h', remaining_fraction: 0.94, reset_time: futureResetIso },
+              { id: 'gemini-weekly', remaining_fraction: 0.86, reset_time: futureResetIso },
+            ],
+          }],
+        },
+      },
+    }));
+    c.send({ op: 'usage', ref: 3, days: 7 });
+    await c.next((m) => m.ev === 'usage' && m.ref === 3);
+
+    const t4At = Date.now();
+    c.send({ op: 'send', sid: s.id, text: 'hybrid-opus-turn-4' });
+    const opus4Reply = await c.next((m) => m.ev === 'cli' && m.sid === s.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text' && b.text.includes('hybrid-opus-turn-4')));
+    assert.match(opus4Reply.msg.message.content[0].text, /\[via:sub:claude-opus-5-5\]/);
+    const opusIdle4 = (await c.next((m) => m.ev === 'session' && m.session.id === s.id && m.session.status === 'idle' && m.session.updatedAt >= t4At)).session;
+    assert.equal(opusIdle4.billing, 'sub');
+    assert.equal(opusIdle4.effectiveModel, 'claude-opus-5-5');
+    assert.equal(opusIdle4.costUsd, apiCostAfterSpillover);
+
+    c.end();
+  } finally {
+    await stopAll(bridge, stateDir);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Swarm mode directive, swarm_board op, live worker status, and pre-reply failed prompt carry-forward', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-'));
+  const stateDir = path.join(tmp, 'state');
+  const agyDir = path.join(tmp, 'agy-data');
+  const repo = path.join(tmp, 'repos', 'swarm-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(agyDir, { recursive: true });
+
+  const port = await freePort();
+  const bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, {
+    CCM_LEGACY_PROTO: '0',
+    FAKE_AGY_STREAM: '1',
+    CCM_STUCK_TOOL_GRACE_MS: '50',
+  });
+  const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+  const c = connect(port);
+  try {
+    c.send({ op: 'hello', token });
+    await c.next((m) => m.ev === 'hello');
+    await c.next((m) => m.ev === 'sessions');
+
+    // Start a task with swarm: true -> verifies Swarm Mode directive + live swarm_board + SessionSummary.swarm
+    c.send({ op: 'start', ref: 1, cwd: repo, prompt: 'Build parser in parallel', swarm: true });
+    const started = (await c.next((m) => m.ev === 'started' && m.ref === 1)).session;
+    const swReply = await c.next((m) => m.ev === 'cli' && m.sid === started.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text' && b.text.includes('Swarm started:')));
+    assert.match(swReply.msg.message.content[0].text, /\[Swarm Mode:/);
+    assert.match(swReply.msg.message.content[0].text, /Build parser in parallel/);
+
+    const swIdle = (await c.next((m) => m.ev === 'session' && m.session.id === started.id && m.session.status === 'idle')).session;
+    assert.equal(swIdle.swarm?.title, 'Test Swarm');
+    assert.equal(swIdle.swarm?.working, 1);
+    assert.equal(swIdle.swarm?.members?.length, 2);
+
+    c.send({ op: 'swarm_board', ref: 2, sid: started.id });
+    const board = await c.next((m) => m.ev === 'swarm_board' && m.ref === 2);
+    assert.equal(board.swarm.title, 'Test Swarm');
+    assert.equal(board.messages.length, 1);
+    assert.equal(board.messages[0].agent, 'coordinator');
+    assert.match(board.messages[0].text, /@parser handle parser task/);
+
+    // Verify /swarm status command prints summary note cleanly without sending to AGY
+    c.send({ op: 'send', sid: started.id, text: '/swarm' });
+    const statusNote = await c.next((m) => m.ev === 'cli' && m.sid === started.id && m.msg.type === 'bridge' && m.msg.subtype === 'note' && m.msg.message.includes('Test Swarm'));
+    assert.match(statusNote.msg.message, /parser \(worker\): working/);
+
+    // Start a second session to verify pre-reply failed prompt carry-forward on an existing conversation
+    c.send({ op: 'start', ref: 3, cwd: repo, prompt: 'first-turn-ok' });
+    const s2 = (await c.next((m) => m.ev === 'started' && m.ref === 3)).session;
+    await c.next((m) => m.ev === 'session' && m.session.id === s2.id && m.session.status === 'idle');
+
+    // Simulate agy process restarting on the next turn and failing at startup before receiving the prompt
+    c.send({ op: 'mode', sid: s2.id, mode: 'fast' });
+    await c.next((m) => m.ev === 'cli' && m.sid === s2.id && m.msg.type === 'bridge' && m.msg.message.includes('Fast mode'));
+    fs.writeFileSync(path.join(agyDir, 'fake-auth-error-once'), '1');
+    c.send({ op: 'send', sid: s2.id, text: 'Support swarm mode.' });
+    await c.next((m) => m.ev === 'session' && m.session.id === s2.id && m.session.status === 'error');
+
+    // Follow-up message must include the failed prior message so AGY never loses it
+    c.send({ op: 'send', sid: s2.id, text: 'For speedy delivery.' });
+    const followReply = await c.next((m) => m.ev === 'cli' && m.sid === s2.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text' && b.text.includes('For speedy delivery.')));
+    const text = followReply.msg.message.content[0].text;
+    assert.match(text, /Earlier message\(s\) in this task whose turn failed before a reply/);
+    assert.match(text, /Support swarm mode\./);
+
+    c.end();
+  } finally {
+    await stopAll(bridge, stateDir);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('proxy, set_proxy, test_proxy, and AGY proxy env propagation', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-'));
+  const stateDir = path.join(tmp, 'state');
+  const repo = path.join(tmp, 'repos', 'proxy-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const targetSrv = http.createServer((req, res) => {
+    res.writeHead(204);
+    res.end();
+  });
+  await new Promise((r) => targetSrv.listen(0, '127.0.0.1', r));
+  const targetUrl = `http://127.0.0.1:${targetSrv.address().port}/health`;
+
+  let seenProxyTarget = '';
+  const proxySrv = http.createServer((req, res) => {
+    seenProxyTarget = req.url ?? '';
+    res.writeHead(204);
+    res.end();
+  });
+  await new Promise((r) => proxySrv.listen(0, '127.0.0.1', r));
+  const mockProxyUrl = `http://127.0.0.1:${proxySrv.address().port}`;
+  const closedPort = await freePort();
+
+  const port = await freePort();
+  const bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, {
+    CCM_LEGACY_PROTO: '0',
+    FAKE_AGY_STREAM: '1',
+    CCM_PROXY_TEST_URL: targetUrl,
+    HTTP_PROXY: '',
+    HTTPS_PROXY: '',
+    http_proxy: '',
+    https_proxy: '',
+    ALL_PROXY: 'socks5://127.0.0.1:9999',
+    all_proxy: 'socks5://127.0.0.1:9999',
+  });
+  const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+  const c = connect(port);
+  try {
+    c.send({ op: 'hello', token });
+    await c.next((m) => m.ev === 'hello');
+    await c.next((m) => m.ev === 'sessions');
+
+    // 1. Default proxy mode is auto
+    c.send({ op: 'proxy', ref: 1 });
+    const defProxy = (await c.next((m) => m.ev === 'proxy' && m.ref === 1)).proxy;
+    assert.equal(defProxy.mode, 'auto');
+
+    // 2. Rejects blank URL or unsupported scheme in http mode
+    c.send({ op: 'set_proxy', ref: 2, mode: 'http', url: '' });
+    const errBlank = await c.next((m) => m.ev === 'error' && m.ref === 2);
+    assert.match(errBlank.message, /Enter a proxy URL/);
+
+    c.send({ op: 'set_proxy', ref: 3, mode: 'http', url: 'ftp://127.0.0.1:10808' });
+    const errScheme = await c.next((m) => m.ev === 'error' && m.ref === 3);
+    assert.match(errScheme.message, /must use http:\/\/, https:\/\/, socks5:\/\/, or socks5h:\/\//);
+
+    // 3. Save explicit HTTP proxy (without scheme -> normalized to http://) & verify persistence + AGY env
+    c.send({ op: 'set_proxy', ref: 4, mode: 'http', url: '127.0.0.1:10808', noProxy: 'corp.local' });
+    const savedHttp = (await c.next((m) => m.ev === 'proxy' && m.ref === 4)).proxy;
+    assert.equal(savedHttp.mode, 'http');
+    assert.equal(savedHttp.url, 'http://127.0.0.1:10808');
+    assert.equal(savedHttp.noProxy, 'corp.local');
+    assert.equal(savedHttp.effectiveUrl, 'http://127.0.0.1:10808');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'proxy.json'), 'utf8')).url, 'http://127.0.0.1:10808');
+
+    c.send({ op: 'start', ref: 5, cwd: repo, prompt: 'proxy-env' });
+    const s = (await c.next((m) => m.ev === 'started' && m.ref === 5)).session;
+    const reply1 = await c.next((m) => m.ev === 'cli' && m.sid === s.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text' && b.text.includes('[proxy:')));
+    const text1 = reply1.msg.message.content[0].text;
+    assert.match(text1, /HTTP=http:\/\/127\.0\.0\.1:10808\|HTTPS=http:\/\/127\.0\.0\.1:10808\|http=http:\/\/127\.0\.0\.1:10808\|/);
+    for (const host of ['127.0.0.1', 'localhost', '::1', 'corp.local']) {
+      assert.match(text1, new RegExp(`NO=[^|]*${host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    }
+    assert.match(text1, /\|MODE=http\|AGY_NO_PROXY=1\|ALL=\]/);
+    await c.next((m) => m.ev === 'session' && m.session.id === s.id && m.session.status === 'idle');
+
+    // 4. Switch to direct mode -> preserves saved URL, restarts session on next turn, strips proxy vars
+    c.send({ op: 'set_proxy', ref: 6, mode: 'direct' });
+    const savedDirect = (await c.next((m) => m.ev === 'proxy' && m.ref === 6)).proxy;
+    assert.equal(savedDirect.mode, 'direct');
+    assert.equal(savedDirect.url, 'http://127.0.0.1:10808');
+    assert.equal(savedDirect.effectiveUrl, '');
+
+    const t2At = Date.now();
+    c.send({ op: 'send', sid: s.id, text: 'proxy-env-2' });
+    const reply2 = await c.next((m) => m.ev === 'cli' && m.sid === s.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text' && b.text.includes('proxy-env-2')));
+    const text2 = reply2.msg.message.content[0].text;
+    assert.match(text2, /HTTP=\|HTTPS=\|http=\|/);
+    assert.match(text2, /\|MODE=direct\|AGY_NO_PROXY=\|ALL=\]/);
+    await c.next((m) => m.ev === 'session' && m.session.id === s.id && m.session.status === 'idle' && m.session.updatedAt >= t2At);
+
+    // 5. test_proxy succeeds against mock HTTP proxy and fails on closed port
+    c.send({ op: 'test_proxy', ref: 7, mode: 'http', url: mockProxyUrl });
+    const okTest = (await c.next((m) => m.ev === 'proxy_test' && m.ref === 7)).result;
+    assert.equal(okTest.ok, true);
+    assert.equal(okTest.statusCode, 204);
+    assert.equal(okTest.proxyUrl, mockProxyUrl);
+    assert.equal(seenProxyTarget, targetUrl);
+    assert.ok(okTest.latencyMs >= 0);
+
+    c.send({ op: 'test_proxy', ref: 8, mode: 'http', url: `http://127.0.0.1:${closedPort}` });
+    const failTest = (await c.next((m) => m.ev === 'proxy_test' && m.ref === 8)).result;
+    assert.equal(failTest.ok, false);
+    assert.ok(failTest.error);
+
+    c.end();
+  } finally {
+    proxySrv.close();
+    targetSrv.close();
+    await stopAll(bridge, stateDir);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('idle exit shutdown result from AGY does not duplicate assistant response or double-count tokens', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-'));
+  const stateDir = path.join(tmp, 'state');
+  const repo = path.join(tmp, 'repos', 'idle-dup-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const port = await freePort();
+  const bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, {
+    CCM_LEGACY_PROTO: '0',
+    FAKE_AGY_STREAM: '1',
+    FAKE_AGY_SHUTDOWN_RESULT: '1',
+    CCM_IDLE_EXIT_MS: '250',
+  });
+  const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+  const c = connect(port);
+  try {
+    c.send({ op: 'hello', token });
+    await c.next((m) => m.ev === 'hello');
+    await c.next((m) => m.ev === 'sessions');
+
+    c.send({ op: 'start', ref: 1, cwd: repo, prompt: 'hello-once' });
+    const s = (await c.next((m) => m.ev === 'started' && m.ref === 1)).session;
+    await c.next((m) => m.ev === 'cli' && m.sid === s.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text' && b.text.includes('hello-once')));
+    const idle1 = (await c.next((m) => m.ev === 'session' && m.session.id === s.id && m.session.status === 'idle')).session;
+
+    // Wait for CCM_IDLE_EXIT_MS to fire SIGTERM, triggering fake-claude's shutdown SUCCESS result
+    const stopped = (await c.next((m) => m.ev === 'session' && m.session.id === s.id && m.session.running === false, 5000)).session;
+    // Give any stray post-exit lines a brief moment to settle
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.equal(stopped.outputTokens, idle1.outputTokens);
+    assert.equal(stopped.inputTokens, idle1.inputTokens);
+    assert.equal(stopped.cacheReadTokens, idle1.cacheReadTokens);
+
+    const events = fs.readFileSync(path.join(stateDir, 'sessions', `${s.id}.jsonl`), 'utf8')
+      .split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const assistantTextEvents = events.filter((e) => e.type === 'assistant' && e.message?.content?.some((b) => b.type === 'text'));
+    const resultEvents = events.filter((e) => e.type === 'result');
+    assert.equal(assistantTextEvents.length, 1);
+    assert.equal(resultEvents.length, 1);
+
+    c.end();
+  } finally {
+    await stopAll(bridge, stateDir);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('subscribe with afterSeq returns flat events_delta with lastSeq and recovers turns missed while unsubscribed', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-'));
+  const stateDir = path.join(tmp, 'state');
+  const repo = path.join(tmp, 'repos', 'delta-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const port = await freePort();
+  const bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, {
+    CCM_LEGACY_PROTO: '0',
+    FAKE_AGY_STREAM: '1',
+  });
+  const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+  const c = connect(port);
+  try {
+    c.send({ op: 'hello', token });
+    await c.next((m) => m.ev === 'hello');
+    await c.next((m) => m.ev === 'sessions');
+
+    c.send({ op: 'start', ref: 1, cwd: repo, prompt: 'initial-turn' });
+    const s = (await c.next((m) => m.ev === 'started' && m.ref === 1)).session;
+
+    c.send({ op: 'subscribe', ref: 2, sid: s.id });
+    const initialHist = await c.next((m) => m.ev === 'history' && m.ref === 2);
+    assert.ok(initialHist.lastSeq > 0);
+    assert.equal(initialHist.seq, initialHist.lastSeq);
+
+    const idle1 = (await c.next((m) => m.ev === 'session' && m.session.id === s.id && m.session.status === 'idle')).session;
+
+    // Fetch post-turn lastSeq, then unsubscribe to simulate background/reconnect gap
+    c.send({ op: 'subscribe', ref: 3, sid: s.id });
+    const histIdle = await c.next((m) => m.ev === 'history' && m.ref === 3);
+    const savedLastSeq = histIdle.lastSeq;
+    assert.ok(savedLastSeq > 0);
+    assert.equal(histIdle.seq, savedLastSeq);
+
+    c.send({ op: 'unsubscribe', sid: s.id });
+    c.send({ op: 'send', sid: s.id, text: 'missed-while-unsubscribed' });
+    await c.next((m) => m.ev === 'session' && m.session.id === s.id && m.session.status === 'idle' && m.session.outputTokens > idle1.outputTokens);
+
+    c.send({ op: 'subscribe', ref: 42, sid: s.id, afterSeq: savedLastSeq });
+    const delta = await c.next((m) => m.ev === 'events_delta' && m.ref === 42);
+    assert.ok(delta.lastSeq > savedLastSeq);
+    assert.equal(delta.toSeq, delta.lastSeq);
+    assert.ok(delta.events.length >= 2);
+    for (const e of delta.events) {
+      assert.equal(typeof e.type, 'string');
+      assert.equal(e.msg, undefined);
+      assert.equal(typeof e.seq, 'number');
+      assert.ok(e.seq > savedLastSeq);
+    }
+    assert.ok(delta.events.some((e) => e.type === 'assistant' && e.message?.content?.some((b) => b.type === 'text' && b.text.includes('missed-while-unsubscribed'))));
+    assert.ok(delta.events.some((e) => e.type === 'result' && !e.is_error));
+
+    c.send({ op: 'subscribe', ref: 43, sid: s.id, afterSeq: delta.lastSeq });
+    const emptyDelta = await c.next((m) => m.ev === 'events_delta' && m.ref === 43);
+    assert.equal(emptyDelta.events.length, 0);
+    assert.equal(emptyDelta.lastSeq, delta.lastSeq);
+
+    c.send({ op: 'subscribe', ref: 44, sid: s.id, afterSeq: delta.lastSeq + 50 });
+    const fallbackHist = await c.next((m) => m.ev === 'history' && m.ref === 44);
+    assert.equal(fallbackHist.lastSeq, delta.lastSeq);
+
+    c.end();
+  } finally {
+    await stopAll(bridge, stateDir);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('AGY update_steps tracks live TODO checklist in session summary, persists across restarts, and clears on next turn', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-'));
+  const stateDir = path.join(tmp, 'state');
+  const repo = path.join(tmp, 'repos', 'steps-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const port = await freePort();
+  let bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, {
+    CCM_LEGACY_PROTO: '0',
+    FAKE_AGY_STREAM: '1',
+  });
+  const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+  const c = connect(port);
+  try {
+    c.send({ op: 'hello', token });
+    await c.next((m) => m.ev === 'hello');
+    await c.next((m) => m.ev === 'sessions');
+
+    c.send({ op: 'start', ref: 1, cwd: repo, prompt: 'update-steps-demo' });
+    const s = (await c.next((m) => m.ev === 'started' && m.ref === 1)).session;
+
+    const mid = (await c.next((m) =>
+      m.ev === 'session' &&
+      m.session.id === s.id &&
+      Array.isArray(m.session.steps) &&
+      m.session.steps.length === 3 &&
+      m.session.steps[1].status === 'in_progress'
+    )).session;
+    assert.equal(mid.lastActivity, '1/3 · Patch bridge');
+
+    const idle = (await c.next((m) =>
+      m.ev === 'session' &&
+      m.session.id === s.id &&
+      m.session.status === 'idle' &&
+      m.session.steps.every((st) => st.status === 'done')
+    )).session;
+    assert.deepEqual(idle.steps.map((st) => st.title), ['Inspect target', 'Patch bridge', 'Run tests']);
+
+    // Survives bridge restart
+    c.end();
+    bridge.kill('SIGTERM');
+    await new Promise((r) => bridge.once('exit', r));
+    const port2 = await freePort();
+    bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port2, {
+      CCM_LEGACY_PROTO: '0',
+      FAKE_AGY_STREAM: '1',
+    });
+    const c2 = connect(port2);
+    c2.send({ op: 'hello', token });
+    await c2.next((m) => m.ev === 'hello');
+    const restoredList = (await c2.next((m) => m.ev === 'sessions')).sessions;
+    const restored = restoredList.find((x) => x.id === s.id);
+    assert.equal(restored.steps.length, 3);
+    assert.ok(restored.steps.every((st) => st.status === 'done'));
+
+    // Next user turn clears stale steps
+    c2.send({ op: 'send', sid: s.id, text: 'next turn without steps' });
+    const nextIdle = (await c2.next((m) =>
+      m.ev === 'session' &&
+      m.session.id === s.id &&
+      m.session.status === 'idle' &&
+      m.session.outputTokens > idle.outputTokens
+    )).session;
+    assert.deepEqual(nextIdle.steps, []);
+    c2.end();
+  } finally {
+    await stopAll(bridge, stateDir);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('bridge discovers skills (workspace > global > builtin), pins per session, handles /skill, and persists across restart', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-skills-'));
+  const stateDir = path.join(tmp, 'state');
+  const fakeHome = path.join(tmp, 'home');
+  const agyDir = path.join(tmp, 'agy-data');
+  const reposRoot = path.join(tmp, 'repos');
+  const repo = path.join(reposRoot, 'physics');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+
+  const writeSkill = (base, rel, name, body) => {
+    const p = path.join(base, rel, 'SKILL.md');
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, `---\nname: ${name}\n${body}\n---\n# ${name}\n`);
+    return p;
+  };
+  const wsSkill = writeSkill(
+    repo,
+    '.agents/skills/physics-explainer',
+    'physics-explainer',
+    'description: >-\n  Workspace physics explainer override.',
+  );
+  writeSkill(fakeHome, '.gemini/config/skills/physics-explainer', 'physics-explainer', 'description: Shadowed global');
+  const opusSkill = writeSkill(
+    fakeHome,
+    '.gemini/config/skills/science-explainer-video',
+    'science-explainer-video',
+    'description: "Opus 5.5 and 5.6 explainer videos."',
+  );
+  writeSkill(agyDir, 'builtin/skills/run-workflow', 'run-workflow', 'description: Builtin workflow runner.');
+  writeSkill(agyDir, 'builtin/skills/swarm_monitor', 'swarm_monitor', 'description: Internal swarm monitor.');
+  writeSkill(agyDir, 'builtin/skills/internal-only', 'internal-only', 'description: Hidden\nmodel_invocable: false');
+
+  const port = await freePort();
+  let bridge = await startBridge(stateDir, reposRoot, port, {
+    CCM_LEGACY_PROTO: '0',
+    FAKE_AGY_STREAM: '1',
+    HOME: fakeHome,
+    CCM_AGY_DIR: agyDir,
+  });
+  const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+  const c = connect(port);
+  try {
+    c.send({ op: 'hello', token });
+    await c.next((m) => m.ev === 'hello');
+    await c.next((m) => m.ev === 'sessions');
+
+    c.send({ op: 'skills', ref: 10, cwd: repo });
+    const skEv = await c.next((m) => m.ev === 'skills' && m.ref === 10);
+    assert.deepEqual(
+      skEv.skills.map((s) => s.name),
+      ['physics-explainer', 'science-explainer-video', 'run-workflow'],
+    );
+    assert.equal(skEv.skills[0].scope, 'workspace');
+    assert.equal(skEv.skills[0].description, 'Workspace physics explainer override.');
+    assert.equal(fs.realpathSync(skEv.skills[0].path), fs.realpathSync(wsSkill));
+    assert.equal(skEv.skills[1].scope, 'global');
+    assert.equal(skEv.skills[1].builtin, false);
+    assert.equal(skEv.skills[2].scope, 'builtin');
+    assert.equal(skEv.skills[2].builtin, true);
+
+    c.send({ op: 'start', ref: 11, cwd: repo, prompt: 'make capacitor animation', skill: 'science-explainer-video' });
+    const started = (await c.next((m) => m.ev === 'started' && m.ref === 11)).session;
+    assert.equal(started.skill, 'science-explainer-video');
+
+    c.send({ op: 'subscribe', ref: 12, sid: started.id });
+    await c.next((m) => m.ev === 'history' && m.ref === 12);
+    const idle1 = (await c.next((m) => m.ev === 'session' && m.session.id === started.id && m.session.status === 'idle')).session;
+    assert.equal(idle1.skill, 'science-explainer-video');
+
+    c.send({ op: 'subscribe', ref: 13, sid: started.id });
+    const hist1 = await c.next((m) => m.ev === 'history' && m.ref === 13);
+    const userTexts1 = hist1.events
+      .filter((e) => e.type === 'user' && typeof e.message?.content === 'string')
+      .map((e) => e.message.content);
+    assert.deepEqual(userTexts1, ['make capacitor animation']);
+    const reply1 = hist1.events.find((e) => e.type === 'result')?.result ?? '';
+    assert.ok(reply1.includes('[Selected Skill: science-explainer-video]'));
+    assert.ok(reply1.includes(fs.realpathSync(opusSkill)));
+
+    // Subsequent normal send keeps pinned skill automatically
+    c.send({ op: 'send', ref: 14, sid: started.id, text: 'add labels' });
+    const idle2 = (await c.next((m) => m.ev === 'session' && m.session.id === started.id && m.session.status === 'idle' && m.session.outputTokens > idle1.outputTokens)).session;
+    c.send({ op: 'subscribe', ref: 15, sid: started.id });
+    const hist2 = await c.next((m) => m.ev === 'history' && m.ref === 15);
+    const results2 = hist2.events.filter((e) => e.type === 'result').map((e) => e.result);
+    assert.ok(results2.at(-1).includes('[Selected Skill: science-explainer-video]'));
+
+    // `/skill` command lists available skills without calling CLI
+    c.send({ op: 'send', sid: started.id, text: '/skill' });
+    const listNote = await c.next((m) => m.ev === 'cli' && m.sid === started.id && m.msg.type === 'bridge' && m.msg.message.includes('Current skill: science-explainer-video'));
+    assert.ok(listNote.msg.message.includes('physics-explainer (workspace)'));
+
+    // `op: 'skill'` clears pinned skill
+    c.send({ op: 'skill', sid: started.id, skill: null });
+    const cleared = (await c.next((m) => m.ev === 'session' && m.session.id === started.id && m.session.skill === null)).session;
+    assert.equal(cleared.skill, null);
+
+    // `/skill <name> <prompt>` pins and sends in one turn
+    c.send({ op: 'send', sid: started.id, text: '/skill physics-explainer explain ohm law' });
+    const idle3 = (await c.next((m) => m.ev === 'session' && m.session.id === started.id && m.session.status === 'idle' && m.session.outputTokens > idle2.outputTokens)).session;
+    assert.equal(idle3.skill, 'physics-explainer');
+    c.send({ op: 'subscribe', ref: 16, sid: started.id });
+    const hist3 = await c.next((m) => m.ev === 'history' && m.ref === 16);
+    const lastResult = hist3.events.filter((e) => e.type === 'result').at(-1)?.result ?? '';
+    assert.ok(lastResult.includes('[Selected Skill: physics-explainer]'));
+    assert.ok(lastResult.includes('explain ohm law'));
+
+    // `/skill off` clears again, then pin via op: 'skill' before restart
+    c.send({ op: 'send', sid: started.id, text: '/skill off' });
+    await c.next((m) => m.ev === 'session' && m.session.id === started.id && m.session.skill === null);
+    c.send({ op: 'skill', sid: started.id, skill: 'science-explainer-video' });
+    await c.next((m) => m.ev === 'session' && m.session.id === started.id && m.session.skill === 'science-explainer-video');
+
+    // Survives bridge restart
+    c.end();
+    bridge.kill('SIGTERM');
+    await new Promise((r) => bridge.once('exit', r));
+    const port2 = await freePort();
+    bridge = await startBridge(stateDir, reposRoot, port2, {
+      CCM_LEGACY_PROTO: '0',
+      FAKE_AGY_STREAM: '1',
+      HOME: fakeHome,
+      CCM_AGY_DIR: agyDir,
+    });
+    const c2 = connect(port2);
+    c2.send({ op: 'hello', token });
+    await c2.next((m) => m.ev === 'hello');
+    const restored = (await c2.next((m) => m.ev === 'sessions')).sessions.find((x) => x.id === started.id);
+    assert.equal(restored.skill, 'science-explainer-video');
+    c2.end();
+  } finally {
+    await stopAll(bridge, stateDir);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Google OAuth login auto-renewal: proactive expiry refresh, 401/auth recovery, direct endpoint & invalid_grant handling', async () => {
+  const http = await import('node:http');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-'));
+  const stateDir = path.join(tmp, 'state');
+  const agyDir = path.join(tmp, 'agy-data');
+  const repo = path.join(tmp, 'repos', 'oauth-renew');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(agyDir, { recursive: true });
+
+  const claims = Buffer.from(JSON.stringify({ email: 'renew@antigravity.dev', name: 'Renew User' })).toString('base64url');
+  const tokenPath = path.join(agyDir, 'antigravity-oauth-token');
+  const soonExpiryIso = new Date(Date.now() + 2 * 60_000).toISOString(); // inside 10m lead window
+  fs.writeFileSync(tokenPath, JSON.stringify({
+    token: {
+      access_token: 'ya29.initial-soon-expiring',
+      token_type: 'Bearer',
+      refresh_token: '1//initial-refresh',
+      expiry: soonExpiryIso,
+      expires_in: 120,
+    },
+    auth_method: 'consumer',
+    id_token: `eyJhbGciOiJSUzI1NiJ9.${claims}.sig`,
+  }));
+
+  const port = await freePort();
+  const bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, {
+    CCM_LEGACY_PROTO: '0',
+    FAKE_AGY_STREAM: '1',
+    FAKE_AGY_USAGE: '1',
+    CCM_OAUTH_RENEW_LEAD_MS: '600000',
+    CCM_OAUTH_RENEW_CHECK_MS: '100',
+  });
+  const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+  const c = connect(port);
+  let directServer = null;
+  let bridge2 = null;
+  try {
+    c.send({ op: 'hello', token });
+    await c.next((m) => m.ev === 'hello');
+    await c.next((m) => m.ev === 'sessions');
+
+    // Wait for proactive startup auto-renewal (since expiry was 2m away < 10m lead window).
+    const renewedPush = await c.next((m) => m.ev === 'auth' && m.auth?.lastRenewedAt > 0, 8000);
+    assert.equal(renewedPush.auth.loggedIn, true);
+    assert.equal(renewedPush.auth.autoRenew, true);
+    assert.equal(renewedPush.auth.needsRelogin, false);
+    assert.ok(renewedPush.auth.tokenExpiresAt > Date.parse(soonExpiryIso) + 300_000);
+    const afterProactive = JSON.parse(fs.readFileSync(tokenPath, 'utf8'));
+    assert.match(afterProactive.token.access_token, /^ya29\.renewed-/);
+
+    // Toggle autoRenew off & on via set_auth
+    c.send({ op: 'set_auth', ref: 1, autoRenew: false });
+    const offRes = await c.next((m) => m.ev === 'auth' && m.ref === 1);
+    assert.equal(offRes.auth.autoRenew, false);
+
+    c.send({ op: 'set_auth', ref: 2, autoRenew: true });
+    const onRes = await c.next((m) => m.ev === 'auth' && m.ref === 2);
+    assert.equal(onRes.auth.autoRenew, true);
+
+    // Reactive mid-turn 401 UNAUTHENTICATED auto-recovery
+    c.send({ op: 'start', ref: 3, cwd: repo, prompt: 'initial-ok' });
+    const s1 = (await c.next((m) => m.ev === 'started' && m.ref === 3)).session;
+    await c.next((m) => m.ev === 'session' && m.session.id === s1.id && m.session.status === 'idle');
+
+    fs.writeFileSync(path.join(agyDir, 'fake-401-once'), '1');
+    const prevAccessToken = JSON.parse(fs.readFileSync(tokenPath, 'utf8')).token.access_token;
+    c.send({ op: 'send', sid: s1.id, text: 'resume-after-401' });
+    await c.next((m) => m.ev === 'cli' && m.sid === s1.id && m.msg.type === 'bridge' && m.msg.message.includes('Google login renewed automatically'));
+    const reply401 = await c.next((m) => m.ev === 'cli' && m.sid === s1.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text' && b.text.includes('resume-after-401')));
+    assert.ok(reply401);
+    await c.next((m) => m.ev === 'session' && m.session.id === s1.id && m.session.status === 'idle');
+    const tokenAfter401 = JSON.parse(fs.readFileSync(tokenPath, 'utf8')).token.access_token;
+    assert.notEqual(tokenAfter401, prevAccessToken);
+
+    // Pre-reply startup auth error (e.g., exited(1) "Error: authentication required") also self-heals when refresh_token exists
+    c.send({ op: 'mode', sid: s1.id, mode: 'fast' });
+    await c.next((m) => m.ev === 'cli' && m.sid === s1.id && m.msg.type === 'bridge' && m.msg.message.includes('Fast mode'));
+    fs.writeFileSync(path.join(agyDir, 'fake-auth-error-once'), '1');
+    c.send({ op: 'send', sid: s1.id, text: 'startup-auth-recover' });
+    const startupReply = await c.next((m) => m.ev === 'cli' && m.sid === s1.id && m.msg.type === 'assistant' && m.msg.message.content.some((b) => b.type === 'text' && b.text.includes('startup-auth-recover')), 8000);
+    assert.ok(startupReply);
+    await c.next((m) => m.ev === 'session' && m.session.id === s1.id && m.session.status === 'idle');
+
+    // Transient proxy/network failure must NOT falsely mark needsRelogin = true and must restore token expiry
+    fs.writeFileSync(path.join(agyDir, 'fake-oauth-proxy-down'), '1');
+    c.send({ op: 'renew_auth', ref: 40 });
+    const proxyFail = await c.next((m) => m.ev === 'auth' && m.ref === 40);
+    assert.equal(proxyFail.ok, false);
+    assert.equal(proxyFail.auth.needsRelogin, false);
+    assert.match(proxyFail.auth.renewalError || '', /network error|proxyconnect/i);
+    const restoredTok = JSON.parse(fs.readFileSync(tokenPath, 'utf8'));
+    assert.ok(Date.parse(restoredTok.token.expiry) > Date.now());
+    fs.rmSync(path.join(agyDir, 'fake-oauth-proxy-down'), { force: true });
+
+    // Permanent invalid_grant sets needsRelogin = true, external token update auto-heals it, and renew_auth also clears it
+    fs.writeFileSync(path.join(agyDir, 'fake-oauth-invalid-grant'), '1');
+    c.send({ op: 'renew_auth', ref: 4 });
+    const failedRenew = await c.next((m) => m.ev === 'auth' && m.ref === 4);
+    assert.equal(failedRenew.ok, false);
+    assert.equal(failedRenew.auth.needsRelogin, true);
+    assert.match(failedRenew.auth.renewalError || '', /invalid_grant/i);
+
+    fs.rmSync(path.join(agyDir, 'fake-oauth-invalid-grant'), { force: true });
+    // Simulate another agy process refreshing antigravity-oauth-token on disk
+    const extTok = JSON.parse(fs.readFileSync(tokenPath, 'utf8'));
+    extTok.token.access_token = 'ya29.external-refreshed-by-agy';
+    extTok.token.expiry = new Date(Date.now() + 3600_000).toISOString();
+    fs.writeFileSync(tokenPath, JSON.stringify(extTok, null, 2) + '\n');
+    c.send({ op: 'auth', ref: 41 });
+    const autoHealed = await c.next((m) => m.ev === 'auth' && m.ref === 41);
+    assert.equal(autoHealed.auth.needsRelogin, false);
+    assert.equal(autoHealed.auth.renewalError, undefined);
+
+    c.send({ op: 'renew_auth', ref: 5 });
+    const fixedRenew = await c.next((m) => m.ev === 'auth' && m.ref === 5);
+    assert.equal(fixedRenew.ok, true);
+    assert.equal(fixedRenew.auth.needsRelogin, false);
+    c.end();
+
+    // Direct OAuth endpoint + quota 401 auto-renewal path
+    let directTokenCalls = 0;
+    directServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => { body += d; });
+      req.on('end', () => {
+        if (req.url === '/token') {
+          directTokenCalls++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ access_token: 'ya29.direct-fresh-999', expires_in: 3600 }));
+          return;
+        }
+        if (req.url === '/quota') {
+          if (req.headers.authorization !== 'Bearer ya29.direct-fresh-999') {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { code: 401, status: 'UNAUTHENTICATED' } }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ groups: [{ buckets: [{ id: 'gemini-5h', remaining_fraction: 0.88, reset_time: new Date(Date.now() + 3600_000).toISOString() }] }] }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise((resolve) => directServer.listen(0, '127.0.0.1', resolve));
+    const srvPort = directServer.address().port;
+
+    fs.writeFileSync(tokenPath, JSON.stringify({
+      token: {
+        access_token: 'ya29.stale-direct-token',
+        refresh_token: '1//direct-refresh',
+        expiry: new Date(Date.now() + 3600_000).toISOString(),
+      },
+      auth_method: 'consumer',
+      id_token: `eyJhbGciOiJSUzI1NiJ9.${claims}.sig`,
+    }));
+
+    const stateDir2 = path.join(tmp, 'state2');
+    const port2 = await freePort();
+    bridge2 = await startBridge(stateDir2, path.join(tmp, 'repos'), port2, {
+      CCM_LEGACY_PROTO: '0',
+      FAKE_AGY_STREAM: '1',
+      FAKE_AGY_USAGE: '1',
+      CCM_OAUTH_TOKEN_URL: `http://127.0.0.1:${srvPort}/token`,
+      CCM_QUOTA_URL: `http://127.0.0.1:${srvPort}/quota`,
+    });
+    const token2 = fs.readFileSync(path.join(stateDir2, 'token'), 'utf8').trim();
+    const c2 = connect(port2);
+    c2.send({ op: 'hello', token: token2 });
+    await c2.next((m) => m.ev === 'hello');
+    await c2.next((m) => m.ev === 'sessions');
+
+    c2.send({ op: 'usage', ref: 6, days: 7 });
+    const usageEv = await c2.next((m) => m.ev === 'usage' && m.ref === 6);
+    assert.ok(directTokenCalls >= 1);
+    assert.equal(usageEv.limits?.windows?.[0]?.id, 'gemini-5h');
+    assert.equal(JSON.parse(fs.readFileSync(tokenPath, 'utf8')).token.access_token, 'ya29.direct-fresh-999');
+    c2.end();
+  } finally {
+    if (directServer) await new Promise((r) => directServer.close(r));
+    if (bridge2) await stopAll(bridge2, path.join(tmp, 'state2'));
+    await stopAll(bridge, stateDir);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('dynamic models & effort discovery works end-to-end without hardcoded model or effort lists', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-dyn-models-'));
+  const stateDir = path.join(tmp, 'state');
+  const agyDir = path.join(tmp, 'agy-data');
+  const repo = path.join(tmp, 'repos', 'proj');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(agyDir, { recursive: true });
+  fs.writeFileSync(path.join(agyDir, 'fake-models.txt'), [
+    'gemini-5-quartz-low     Gemini 5 Quartz (Low)',
+    'gemini-5-quartz-ultra   Gemini 5 Quartz (Ultra)',
+    'sentinel-fixed          Sentinel Fixed',
+  ].join('\n') + '\n');
+
+  const port = await freePort();
+  const bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, {
+    CCM_LEGACY_PROTO: '0',
+    CCM_AGY_DIR: agyDir,
+    FAKE_AGY_STREAM: '1',
+  });
+  try {
+    const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+    const c = connect(port);
+    c.send({ op: 'hello', token });
+    const hello = await c.next((m) => m.ev === 'hello');
+    assert.ok(hello.capabilities.includes('dynamic_models'));
+    await c.next((m) => m.ev === 'sessions');
+
+    c.send({ op: 'models', ref: 10, refresh: true });
+    const modelsEv = await c.next((m) => m.ev === 'models' && m.ref === 10);
+    assert.deepEqual(modelsEv.models.map((m) => m.id), ['gemini-5-quartz', 'sentinel-fixed']);
+    assert.deepEqual(modelsEv.efforts.map((e) => e.id), ['low', 'ultra']);
+
+    c.send({ op: 'start', ref: 11, cwd: repo, prompt: 'test dynamic catalog', model: 'gemini-5-quartz', effort: 'ultra' });
+    const { session } = await c.next((m) => m.ev === 'started' && m.ref === 11);
+    assert.equal(session.model, 'gemini-5-quartz');
+    assert.equal(session.effort, 'ultra');
+    await c.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.status === 'idle');
+
+    // Unknown effort outside discovered catalog still throws cleanly.
+    c.send({ op: 'effort', ref: 12, sid: session.id, effort: 'huge' });
+    assert.match((await c.next((m) => m.ev === 'error' && m.ref === 12)).message, /Unknown effort/);
+
+    // `/model sentinel` resolves dynamically against the live catalog.
+    c.send({ op: 'send', sid: session.id, text: '/model sentinel' });
+    await c.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.model === 'sentinel-fixed');
     c.end();
   } finally {
     await stopAll(bridge, stateDir);

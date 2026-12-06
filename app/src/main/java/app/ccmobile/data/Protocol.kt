@@ -12,6 +12,41 @@ import kotlinx.serialization.json.doubleOrNull
 val json = Json { ignoreUnknownKeys = true }
 private val prettyJson = Json { prettyPrint = true }
 
+/** Live state of one native swarm member (see readSwarmState() in ccm-bridge.mjs). */
+@Serializable
+data class SwarmMemberSummary(
+    val name: String,
+    val role: String = "worker",
+    val model: String = "",
+    val status: String = "waiting",
+    val activity: String = "",
+    val killed: Boolean = false,
+    val posts: Int = 0,
+    val failure: String? = null,
+)
+
+/** Live summary of a session's native swarm attached to SessionSummary or swarm_board events. */
+@Serializable
+data class SwarmSummary(
+    val active: Boolean = false,
+    val working: Int = 0,
+    val waiting: Int = 0,
+    val killed: Int = 0,
+    val title: String = "",
+    val head: Int = 0,
+    val members: List<SwarmMemberSummary> = emptyList(),
+)
+
+/** One post from a native swarm's board.jsonl. */
+@Serializable
+data class SwarmBoardMessage(
+    val seq: Int,
+    val agent: String = "",
+    val text: String = "",
+    val time: String = "",
+    val channel: String? = null,
+)
+
 /** A session as the bridge summarises it (see Session.summary() in ccm-bridge.mjs). */
 @Serializable
 data class SessionSummary(
@@ -45,10 +80,18 @@ data class SessionSummary(
     val background: List<String> = emptyList(),
     /** TCP ports the task's processes listen on (a dev server, say). */
     val ports: List<Int> = emptyList(),
+    /** True while Swarm mode is armed for the session's next turn. */
+    val swarmMode: Boolean = false,
+    /** Live swarm summary once the native swarm roster has been created, or null. */
+    val swarm: SwarmSummary? = null,
+    /** Live step checklist (`update_steps` / `TodoWrite`) for the current or most recent turn. */
+    val steps: List<StepItem> = emptyList(),
+    /** Pinned skill name for this session (e.g. "science-explainer-video"), or null for auto. */
+    val skill: String? = null,
 ) {
     val isActive: Boolean get() = status == "working" || status == "needs_approval"
-    /** Not finished: working, waiting for approval, paused by a usage limit, or running background work. */
-    val isOpen: Boolean get() = isActive || status == "limited" || background.isNotEmpty()
+    /** Not finished: working, waiting for approval, paused by a usage limit, running background work, or active swarm. */
+    val isOpen: Boolean get() = isActive || status == "limited" || background.isNotEmpty() || (swarm?.active == true)
     val repoName: String get() = cwd.trimEnd('/').substringAfterLast('/')
     val readTokens: Long get() = inputTokens + cacheReadTokens
 }
@@ -152,17 +195,90 @@ data class AuthStatus(
     val maskedGeminiKey: String? = null,
     val dailyApiLimitUsd: Double = 0.0,
     val todayApiUsd: Double = 0.0,
+    val autoRenew: Boolean = true,
+    val tokenExpiresAt: Long = 0,
+    val lastRenewedAt: Long = 0,
+    val needsRelogin: Boolean = false,
+    val renewalError: String? = null,
+)
+
+/** Outbound proxy settings stored on the bridge (see getProxyConfig() in ccm-bridge.mjs). */
+@Serializable
+data class ProxyConfig(
+    val mode: String = "auto",
+    val url: String = "",
+    val noProxy: String = "",
+    val effectiveUrl: String = "",
+)
+
+/** Connectivity and latency check result from the bridge's `test_proxy` op. */
+@Serializable
+data class ProxyTestResult(
+    val ok: Boolean = false,
+    val latencyMs: Long = 0,
+    val statusCode: Int? = null,
+    val proxyUrl: String = "",
+    val error: String? = null,
 )
 
 /** A sign-in page from `claude auth login`. local: it only finishes in a browser on the bridge's machine. */
 @Serializable
 data class TermLink(val url: String, val local: Boolean)
 
+/** One entry returned by the bridge's `ls` directory browser. */
+@Serializable
+data class DirEntry(
+    val name: String,
+    val path: String,
+    val isDir: Boolean = true,
+    val isGit: Boolean = false,
+)
+
+/** Directory listing from the bridge's `ls` op for the in-app folder browser. */
+@Serializable
+data class DirListing(
+    val path: String,
+    val parent: String? = null,
+    val home: String? = null,
+    val roots: List<String> = emptyList(),
+    val chrootRootfs: String? = null,
+    val entries: List<DirEntry> = emptyList(),
+)
+
 /** A terminal the bridge opened: its id, recent output (base64) and, for a login, its sign-in pages. */
 data class TermOpened(val id: String, val replay: String, val links: List<TermLink>)
 
 @Serializable
 data class Repo(val path: String, val name: String, val branch: String? = null)
+
+/** A skill discovered on the bridge machine (workspace, personal global, or built-in). */
+@Serializable
+data class SkillInfo(
+    val name: String,
+    val description: String = "",
+    val path: String = "",
+    val scope: String = "global",
+    val builtin: Boolean = false,
+)
+
+/** One reasoning-effort level supported by a discovered CLI model. */
+@Serializable
+data class EffortOption(
+    val id: String,
+    val label: String = "",
+    val variantId: String? = null,
+)
+
+/** A model dynamically discovered from `agy models` (grouped across its supported effort levels). */
+@Serializable
+data class ModelInfo(
+    val id: String,
+    val label: String = "",
+    val shortLabel: String = "",
+    val efforts: List<EffortOption> = emptyList(),
+    val defaultEffort: String? = null,
+    val rawIds: List<String> = emptyList(),
+)
 
 /** One of Claude's questions (AskUserQuestion) and its choices. */
 data class Question(val question: String, val header: String, val multiSelect: Boolean, val options: List<QuestionOption>)
@@ -244,10 +360,28 @@ object ToolText {
                     ?: input.str("Role") ?: input.str("TaskName") ?: input.str("Name") ?: input.str("toolSummary") ?: input.str("description") ?: input.str("Action")
             "manage_task" -> listOfNotNull(input.str("Action"), input.str("TaskId")).joinToString(" ").ifBlank { null }
             "schedule" -> input.str("Prompt") ?: input.str("CronExpression")
-            "swarm" -> listOfNotNull(input.str("action"), input.str("name") ?: input.str("title")).joinToString(" ").ifBlank { null }
+            "swarm" -> listOfNotNull(
+                input.str("action"),
+                input.str("op"),
+                input.str("name") ?: input.str("channel") ?: input.str("title"),
+                input.str("model"),
+            ).joinToString(" ").ifBlank { null }
+            "post_message" -> listOfNotNull(
+                input.str("channel")?.takeIf { it.isNotBlank() && it != "main" }?.let { "#$it" },
+                input.str("text"),
+            ).joinToString(": ").ifBlank { null }
+            "read_board" -> listOfNotNull(
+                input.str("channel")?.takeIf { it.isNotBlank() }?.let { if (it == "*") "all channels" else "#$it" },
+                (input["since"] as? JsonPrimitive)?.content?.let { "since #$it" },
+            ).joinToString(" · ").ifBlank { "read board" }
+            "swarm_wait" -> (input["since"] as? JsonPrimitive)?.content?.let { "waiting since #$it" } ?: "waiting for board updates"
             "send_message" -> input.str("Recipient")
             "ask_question", "AskUserQuestion" ->
                 input.arr("questions")?.firstOrNull()?.let { (it as? JsonObject)?.str("question") } ?: input.str("toolSummary")
+            "update_steps", "TodoWrite" -> StepsText.fromToolInput(name, input)?.takeIf { it.isNotEmpty() }?.let { st ->
+                val c = StepsText.counts(st)
+                "${c.done}/${c.total} steps" + (StepsText.currentStepTitle(st)?.let { " · $it" } ?: "")
+            }
             "ExitPlanMode" -> "Plan ready for review"
             else -> input.str("toolSummary") ?: input.str("toolAction")
                 ?: input.values.firstNotNullOfOrNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
@@ -300,4 +434,126 @@ fun contentText(content: JsonElement?): String = when (content) {
     is JsonPrimitive -> content.content
     is JsonArray -> content.mapNotNull { (it as? JsonObject)?.str("text") }.joinToString("\n")
     else -> ""
+}
+
+/** One item in AGY's live step checklist (`update_steps`) or Claude Code's `TodoWrite`. */
+@kotlinx.serialization.Serializable
+data class StepItem(val title: String, val status: String = "pending") {
+    val isDone: Boolean get() = status == "done" || status == "completed"
+    val isInProgress: Boolean get() = status == "in_progress"
+    val isSkipped: Boolean get() = status == "skipped"
+    val isFailed: Boolean get() = status == "failed"
+    val isTerminal: Boolean get() = isDone || isSkipped || isFailed
+}
+
+data class StepCounts(val done: Int, val inProgress: Int, val skipped: Int, val failed: Int, val total: Int) {
+    val allFinished: Boolean get() = total > 0 && (done + skipped + failed) >= total
+}
+
+data class StepWindow(val items: List<StepItem>, val earlierHidden: Int, val laterHidden: Int)
+
+object StepsText {
+    private val validStatuses = setOf("pending", "in_progress", "done", "skipped", "failed")
+
+    fun fromToolInput(name: String, input: JsonObject): List<StepItem>? {
+        if (name != "update_steps" && name != "TodoWrite") return null
+        val key = if (name == "update_steps") "steps" else "todos"
+        val rawEl = input[key] ?: return null
+        val arr = when (rawEl) {
+            is JsonArray -> rawEl
+            is JsonPrimitive -> if (rawEl.isString) runCatching { json.parseToJsonElement(rawEl.content) as? JsonArray }.getOrNull() else null
+            else -> null
+        } ?: return null
+
+        val out = ArrayList<StepItem>(arr.size.coerceAtMost(24))
+        for (el in arr) {
+            val obj = el as? JsonObject ?: continue
+            val title = (obj.str("title") ?: obj.str("content"))?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            val rawStatus = obj.str("status")?.trim()?.lowercase().orEmpty()
+            val status = when {
+                rawStatus == "completed" -> "done"
+                rawStatus in validStatuses -> rawStatus
+                else -> "pending"
+            }
+            out += StepItem(title.take(160), status)
+            if (out.size >= 24) break
+        }
+        return out
+    }
+
+    fun counts(steps: List<StepItem>): StepCounts {
+        var done = 0
+        var inProgress = 0
+        var skipped = 0
+        var failed = 0
+        for (s in steps) {
+            when {
+                s.isDone -> done++
+                s.isInProgress -> inProgress++
+                s.isSkipped -> skipped++
+                s.isFailed -> failed++
+            }
+        }
+        return StepCounts(done = done, inProgress = inProgress, skipped = skipped, failed = failed, total = steps.size)
+    }
+
+    fun currentStepTitle(steps: List<StepItem>): String? =
+        steps.firstOrNull { it.isInProgress }?.title
+            ?: steps.firstOrNull { !it.isTerminal }?.title
+
+    fun summaryLine(steps: List<StepItem>): String {
+        val c = counts(steps)
+        if (c.total == 0) return ""
+        return buildList {
+            add("${c.done}/${c.total} steps")
+            if (c.skipped > 0) add("${c.skipped} skipped")
+            if (c.failed > 0) add("${c.failed} failed")
+        }.joinToString(" · ")
+    }
+
+    fun shortBadge(steps: List<StepItem>): String {
+        val c = counts(steps)
+        return if (c.total > 0) "${c.done}/${c.total}" else "Working"
+    }
+
+    fun window(steps: List<StepItem>, maxVisible: Int = 7): StepWindow {
+        if (steps.isEmpty() || maxVisible <= 0) return StepWindow(emptyList(), 0, steps.size)
+        if (steps.size <= maxVisible) return StepWindow(steps, 0, 0)
+        val focusIdx = steps.indexOfFirst { it.isInProgress }.takeIf { it >= 0 }
+            ?: steps.indexOfFirst { !it.isTerminal }.takeIf { it >= 0 }
+            ?: (steps.size - 1)
+        val start = (focusIdx - 2).coerceIn(0, (steps.size - maxVisible).coerceAtLeast(0))
+        val end = (start + maxVisible).coerceAtMost(steps.size)
+        return StepWindow(steps.subList(start, end), earlierHidden = start, laterHidden = steps.size - end)
+    }
+
+    fun glyph(status: String): String = when (status.lowercase()) {
+        "done", "completed" -> "✓"
+        "in_progress" -> "▶"
+        "skipped" -> "⊘"
+        "failed" -> "✕"
+        else -> "○"
+    }
+
+    fun formatNotificationLines(steps: List<StepItem>, maxVisible: Int = 7): List<String> {
+        val w = window(steps, maxVisible)
+        return buildList {
+            if (w.earlierHidden > 0) add("⋮ ${w.earlierHidden} earlier")
+            for (s in w.items) add("${glyph(s.status)} ${s.title}")
+            if (w.laterHidden > 0) add("⋮ ${w.laterHidden} more")
+        }
+    }
+
+    fun formatWorkingBigText(session: SessionSummary, maxVisible: Int = 7): String {
+        val steps = session.steps
+        if (steps.isEmpty()) return session.lastActivity.ifBlank { "Working…" }
+        val c = counts(steps)
+        val activity = session.lastActivity.trim()
+        val header = if (activity.isNotEmpty() && !activity.startsWith("${c.done}/${c.total}")) {
+            "${summaryLine(steps)} · $activity"
+        } else {
+            summaryLine(steps)
+        }
+        return (listOf(header) + formatNotificationLines(steps, maxVisible)).joinToString("\n")
+    }
 }

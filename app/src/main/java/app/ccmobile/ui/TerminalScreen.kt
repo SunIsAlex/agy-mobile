@@ -83,16 +83,16 @@ internal fun extraKeySequence(seq: String, ctrl: Boolean, alt: Boolean): String 
 private fun terminalTheme(p: Palette): String {
     fun hex(c: androidx.compose.ui.graphics.Color) = "#%06X".format(0xFFFFFF and c.toArgb())
     val ansi = if (p.dark) {
-        listOf("#1F1E1D", "#EC9486", "#8FC78D", "#E5C07B", "#7AA2D6", "#C58FD0", "#7CC4C4", "#D6D3C9",
-            "#6F6C64", "#F2A99D", "#A9D9A7", "#F0D08E", "#9DBCE6", "#D6A8DF", "#9AD6D6", "#F0EEE6")
+        listOf("#18191D", "#F28B82", "#6DD58C", "#FDD663", "#8AB4F8", "#C58AF9", "#78D9EC", "#D2D6DF",
+            "#707684", "#F6AEA9", "#9DE6B1", "#FDE293", "#A8C7FA", "#D7AEFB", "#A1E4F2", "#F0F2F7")
     } else {
-        listOf("#1F1E1D", "#B5402E", "#2F7A2E", "#8F5B08", "#2F5F9E", "#8A3F99", "#1F7A7A", "#5B5A55",
-            "#75736B", "#C4513E", "#3B8A39", "#A86A0C", "#3C6FB5", "#9C4FAB", "#2A8C8C", "#3D3C38")
+        listOf("#121317", "#C5221F", "#188038", "#B06000", "#1A73E8", "#8430CE", "#007B83", "#45474D",
+            "#6A707C", "#D93025", "#1E8E3E", "#C26D00", "#1967D2", "#9334E6", "#008B94", "#2E3036")
     }
     val names = listOf("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
         "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite")
     val colors = names.zip(ansi).joinToString(",") { (n, c) -> "\"$n\":\"$c\"" }
-    val selection = if (p.dark) "#5A3A2C" else "#E8C9BA"
+    val selection = if (p.dark) "#2D436E" else "#D2E3FC"
     return "{\"background\":\"${hex(p.bg)}\",\"foreground\":\"${hex(p.text)}\",\"cursor\":\"${hex(p.clay)}\"," +
         "\"cursorAccent\":\"${hex(p.bg)}\",\"selectionBackground\":\"$selection\",$colors}"
 }

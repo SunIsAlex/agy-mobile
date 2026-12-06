@@ -223,8 +223,13 @@ class ClientToCliEndToEndTest {
             awaitUntil { repo.roots.value == listOf(reposRoot.canonicalPath) || repo.roots.value == listOf(reposRoot.path) }
             awaitUntil { repo.repos.value.any { it.name == "demo" && it.branch == "main" } }
 
-            // 2. Create a new git repo folder through Repository.createFolder
-            val createdPath = repo.createFolder(repo.roots.value.first(), "work/subrepo").getOrThrow()
+            // 2. Create a plain folder by default (no .git), browse via listDir, and opt-in git=true
+            val plainPath = repo.createFolder(repo.roots.value.first(), "work/plain").getOrThrow()
+            assertFalse(File(plainPath, ".git").exists())
+            val listing = repo.listDir(File(plainPath).parent).getOrThrow()
+            assertTrue(listing.entries.any { it.name == "plain" && it.isDir && !it.isGit })
+
+            val createdPath = repo.createFolder(repo.roots.value.first(), "work/subrepo", git = true).getOrThrow()
             assertTrue(File(createdPath, ".git").exists())
             awaitUntil { repo.repos.value.any { it.name == "subrepo" } }
 
@@ -582,17 +587,29 @@ class ClientToCliEndToEndTest {
             assertEquals("AIza...9999", hybridAuth.maskedGeminiKey)
             assertEquals(0.02, hybridAuth.dailyApiLimitUsd, 0.0001)
             assertEquals("0.02", settings.dailyApiLimitUsd)
+            assertTrue(hybridAuth.autoRenew)
 
-            // 2. Explicit Gemini 4 Hydrogen task
+            val disabledRenew = repo.setAutoRenew(false).getOrThrow()
+            assertEquals(false, disabledRenew.autoRenew)
+            assertEquals(false, repo.auth.value?.autoRenew)
+
+            val renewedAuth = repo.renewAuth().getOrThrow()
+            assertTrue(renewedAuth.tokenExpiresAt > System.currentTimeMillis())
+            assertTrue(renewedAuth.lastRenewedAt > 0L)
+            val reenabledRenew = repo.setAutoRenew(true).getOrThrow()
+            assertTrue(reenabledRenew.autoRenew)
+
+            // 2. Explicit Gemini 4 Hydrogen task prefers Google Subscription while Gemini quota remains
             val h4Sid = repo.start(demoRepo.path, "hydrogen-direct", "bypassPermissions", "gemini-4-hydrogen", null)!!
             repo.open(h4Sid)
             awaitUntil {
                 val s = repo.sessions.value.firstOrNull { it.id == h4Sid }
-                s?.status == "idle" && s.billing == "api" && s.costUsd > 0.0
+                s?.status == "idle" && s.billing == "sub" && s.outputTokens > 0
             }
+            assertEquals(0.0, repo.sessions.value.first { it.id == h4Sid }.costUsd, 0.0)
             awaitUntil {
                 repo.items.value[h4Sid].orEmpty().filterIsInstance<AssistantItem>()
-                    .any { it.text.contains("[via:api:gemini-4-hydrogen]") }
+                    .any { it.text.contains("[via:sub:gemini-4-hydrogen]") }
             }
 
             // 3. Hybrid task: Subscription -> 429 spillover to Gemini 4 Hydrogen -> Quota reset back to Subscription
@@ -632,7 +649,7 @@ class ClientToCliEndToEndTest {
             assertNotNull(usage)
             assertTrue(usage!!.todayApiCostUsd > 0.0)
             assertEquals(0.02, usage.dailyApiLimitUsd, 0.0001)
-            assertTrue(usage.days.last().apiRequests >= 2)
+            assertTrue(usage.days.last().apiRequests >= 1)
             assertTrue(usage.days.last().output > usage.days.last().apiOutput)
 
             repo.sendMessage(hybSid, "hybrid-turn-3")
@@ -643,6 +660,371 @@ class ClientToCliEndToEndTest {
             awaitUntil {
                 val s = repo.sessions.value.firstOrNull { it.id == hybSid }
                 s?.status == "idle" && s.billing == "sub" && s.running
+            }
+
+            repo.client.disconnect()
+        } finally {
+            scope.cancel()
+            bridgeProc.destroy()
+            bridgeProc.waitFor()
+            File(stateDir, "keepers").listFiles().orEmpty().forEach { dir ->
+                val pid = Regex("\"pid\":(\\d+)").find(File(dir, "keeper.json").takeIf { it.exists() }?.readText().orEmpty())?.groupValues?.get(1)?.toLong()
+                pid?.let { ProcessHandle.of(it).ifPresent(ProcessHandle::destroy) }
+            }
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun proxySettingsEndToEnd() = runBlocking {
+        val node = findExecutable(
+            "/data/data/com.termux/files/usr/bin/node",
+            "/usr/bin/node",
+            "/usr/local/bin/node",
+            "/opt/homebrew/bin/node",
+        )
+        assumeTrue("node not found", node != null)
+
+        val bridgeDir = File("../bridge").canonicalFile
+        val tmp = Files.createTempDirectory("ccm-kotlin-proxy-").toFile()
+        val stateDir = File(tmp, "state").apply { mkdirs() }
+        val agyDir = File(tmp, "agy-data").apply { mkdirs() }
+        val reposRoot = File(tmp, "repos").apply { mkdirs() }
+        val demoRepo = File(reposRoot, "demo-repo").apply {
+            mkdirs()
+            File(this, "README.md").writeText("# demo\n")
+        }
+
+        val sh = listOf("/bin/sh", "/system/bin/sh").first { File(it).exists() }
+        val fakeCli = File(tmp, "agy").apply {
+            writeText("#!$sh\nexec \"$node\" \"${File(bridgeDir, "test/fake-claude.mjs")}\" \"$@\"\n")
+            setExecutable(true)
+        }
+
+        // Minimal mock HTTP proxy socket answering HEAD with 204
+        val proxyServer = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val proxyPort = proxyServer.localPort
+        val closedPort = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val proxyJob = scope.launch {
+            while (true) {
+                val sock = runCatching { proxyServer.accept() }.getOrNull() ?: break
+                launch {
+                    sock.use { s ->
+                        val r = s.getInputStream().bufferedReader()
+                        while (true) {
+                            val line = r.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        s.getOutputStream().write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray())
+                        s.getOutputStream().flush()
+                    }
+                }
+            }
+        }
+
+        val port = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        val bridgeProc = ProcessBuilder(
+            node!!,
+            File(bridgeDir, "ccm-bridge.mjs").path,
+            "--port", "$port",
+            "--roots", reposRoot.path,
+            "--state-dir", stateDir.path,
+        ).apply {
+            val env = environment()
+            env.keys.removeAll(
+                setOf(
+                    "AGY_SESSION_ID",
+                    "ANTIGRAVITY_CONVERSATION_ID",
+                    "ANTIGRAVITY_SOURCE_METADATA",
+                    "GEMINI_API_KEY",
+                    "GOOGLE_API_KEY",
+                    "AGY_ADC_AUTH",
+                    "GOOGLE_APPLICATION_CREDENTIALS",
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "ALL_PROXY",
+                    "all_proxy",
+                )
+            )
+            env["CCM_CLAUDE_BIN"] = fakeCli.path
+            env["CCM_LEGACY_PROTO"] = "0"
+            env["FAKE_AGY_STREAM"] = "1"
+            env["CCM_ROOT"] = "0"
+            env["CCM_AGY_DIR"] = agyDir.path
+            env["CLAUDE_CONFIG_DIR"] = File(tmp, "claude-config").path
+            env["CLOUDSDK_CONFIG"] = File(tmp, "gcloud-config").path
+            env["CCM_PROXY_TEST_URL"] = "http://127.0.0.1:1/ping"
+        }.redirectErrorStream(true).start()
+
+        try {
+            val reader = bridgeProc.inputStream.bufferedReader()
+            var listening = false
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.contains("ccm-bridge listening")) { listening = true; break }
+            }
+            assertTrue("bridge failed to start", listening)
+            scope.launch { runCatching { reader.forEachLine { } } }
+
+            val token = File(stateDir, "token").readText().trim()
+            val settings = Settings(InMemoryPrefs(), InMemoryPrefs())
+            val repo = Repository(scope, settings)
+            repo.pair("127.0.0.1", port, token)
+            withTimeout(10_000) { repo.client.state.first { it is ConnState.Connected } }
+
+            suspend fun awaitUntil(timeoutMs: Long = 10_000, predicate: () -> Boolean) {
+                val deadline = System.currentTimeMillis() + timeoutMs
+                while (!predicate()) {
+                    if (System.currentTimeMillis() >= deadline) error("Timed out waiting for condition")
+                    delay(40)
+                }
+            }
+
+            // 1. Default proxy config is auto
+            val initialProxy = repo.proxyConfig().getOrThrow()
+            assertEquals("auto", initialProxy.mode)
+
+            // 2. Save explicit HTTP proxy and verify Repository + Settings state + AGY child env
+            val savedProxy = repo.setProxy("http", "127.0.0.1:$proxyPort", "internal.local").getOrThrow()
+            assertEquals("http", savedProxy.mode)
+            assertEquals("http://127.0.0.1:$proxyPort", savedProxy.url)
+            assertEquals("internal.local", savedProxy.noProxy)
+            assertEquals("http://127.0.0.1:$proxyPort", savedProxy.effectiveUrl)
+            assertEquals("http", settings.proxyMode)
+            assertEquals("http://127.0.0.1:$proxyPort", settings.proxyUrl)
+            assertEquals("internal.local", settings.noProxy)
+
+            val sid = repo.start(demoRepo.path, "proxy-env", "bypassPermissions", null, null)!!
+            repo.open(sid)
+            awaitUntil {
+                repo.items.value[sid].orEmpty().filterIsInstance<AssistantItem>()
+                    .any {
+                        it.text.contains("HTTP=http://127.0.0.1:$proxyPort") &&
+                            it.text.contains("internal.local") &&
+                            it.text.contains("MODE=http") &&
+                            it.text.contains("AGY_NO_PROXY=1")
+                    }
+            }
+            awaitUntil { repo.sessions.value.firstOrNull { it.id == sid }?.status == "idle" }
+
+            // 3. Test proxy connectivity (success & failure)
+            val okTest = repo.testProxy("http", "http://127.0.0.1:$proxyPort").getOrThrow()
+            assertTrue(okTest.ok)
+            assertEquals(204, okTest.statusCode)
+            assertEquals("http://127.0.0.1:$proxyPort", okTest.proxyUrl)
+
+            val failTest = repo.testProxy("http", "http://127.0.0.1:$closedPort").getOrThrow()
+            assertFalse(failTest.ok)
+            assertFalse(failTest.error.isNullOrBlank())
+
+            // 4. Switch to direct mode and verify proxy env vars are cleared on next turn while URL stays saved
+            val directProxy = repo.setProxy("direct").getOrThrow()
+            assertEquals("direct", directProxy.mode)
+            assertEquals("http://127.0.0.1:$proxyPort", directProxy.url)
+            assertEquals("", directProxy.effectiveUrl)
+            assertEquals("direct", settings.proxyMode)
+
+            repo.sendMessage(sid, "proxy-env-2")
+            awaitUntil {
+                repo.items.value[sid].orEmpty().filterIsInstance<AssistantItem>()
+                    .any {
+                        it.text.contains("proxy-env-2") &&
+                            it.text.contains("HTTP=|HTTPS=|http=|") &&
+                            it.text.contains("MODE=direct|AGY_NO_PROXY=|")
+                    }
+            }
+
+            repo.client.disconnect()
+        } finally {
+            proxyJob.cancel()
+            runCatching { proxyServer.close() }
+            scope.cancel()
+            bridgeProc.destroy()
+            bridgeProc.waitFor()
+            File(stateDir, "keepers").listFiles().orEmpty().forEach { dir ->
+                val pid = Regex("\"pid\":(\\d+)").find(File(dir, "keeper.json").takeIf { it.exists() }?.readText().orEmpty())?.groupValues?.get(1)?.toLong()
+                pid?.let { ProcessHandle.of(it).ifPresent(ProcessHandle::destroy) }
+            }
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deltaSyncRecoversMessagesMissedWhileClosedOrDisconnected() = runBlocking {
+        val node = findExecutable(
+            "/data/data/com.termux/files/usr/bin/node",
+            "/usr/bin/node",
+            "/usr/local/bin/node",
+            "/opt/homebrew/bin/node",
+        )
+        assumeTrue("node not found", node != null)
+
+        val bridgeDir = File("../bridge").canonicalFile
+        val tmp = Files.createTempDirectory("ccm-delta-c2c").toFile()
+        val reposRoot = File(tmp, "repos").apply { mkdirs() }
+        val demoRepo = File(reposRoot, "demo").apply { mkdirs() }
+        val stateDir = File(tmp, "state")
+        val agyDir = File(tmp, "agy-data")
+
+        val sh = listOf("/bin/sh", "/system/bin/sh").first { File(it).exists() }
+        val fakeCli = File(tmp, "agy").apply {
+            writeText("#!$sh\nexec \"$node\" \"${File(bridgeDir, "test/fake-claude.mjs")}\" \"$@\"\n")
+            setExecutable(true)
+        }
+
+        val port = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        val bridgeProc = ProcessBuilder(
+            node!!,
+            File(bridgeDir, "ccm-bridge.mjs").path,
+            "--port", "$port",
+            "--roots", reposRoot.path,
+            "--state-dir", stateDir.path,
+        ).apply {
+            val env = environment()
+            env.keys.removeAll(
+                setOf(
+                    "AGY_SESSION_ID",
+                    "ANTIGRAVITY_CONVERSATION_ID",
+                    "ANTIGRAVITY_SOURCE_METADATA",
+                    "GEMINI_API_KEY",
+                    "GOOGLE_API_KEY",
+                    "AGY_ADC_AUTH",
+                    "GOOGLE_APPLICATION_CREDENTIALS",
+                )
+            )
+            env["CCM_CLAUDE_BIN"] = fakeCli.path
+            env["CCM_LEGACY_PROTO"] = "0"
+            env["FAKE_AGY_STREAM"] = "1"
+            env["FAKE_AGY_USAGE"] = "1"
+            env["CCM_ROOT"] = "0"
+            env["CCM_AGY_DIR"] = agyDir.path
+            env["CLAUDE_CONFIG_DIR"] = File(tmp, "claude-config").path
+            env["CLOUDSDK_CONFIG"] = File(tmp, "gcloud-config").path
+        }.redirectErrorStream(true).start()
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val reader = bridgeProc.inputStream.bufferedReader()
+            var startupLine: String? = null
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.contains("ccm-bridge listening")) {
+                    startupLine = line
+                    break
+                }
+            }
+            assertNotNull("ccm-bridge exited before listening", startupLine)
+            scope.launch { runCatching { reader.forEachLine { } } }
+
+            val token = File(stateDir, "token").readText().trim()
+            val settings = Settings(InMemoryPrefs(), InMemoryPrefs())
+            val repo = Repository(scope, settings)
+            repo.pair("127.0.0.1", port, token)
+            withTimeout(10_000) { repo.client.state.first { it is ConnState.Connected } }
+
+            val sid = repo.start(demoRepo.path, "turn-one-initial", "bypassPermissions", null, null)!!
+            awaitUntil {
+                repo.sessions.value.firstOrNull { it.id == sid }?.status == "idle" &&
+                    repo.items.value[sid].orEmpty().filterIsInstance<AssistantItem>().any { !it.streaming && it.text.contains("turn-one-initial") }
+            }
+            val turn1Out = repo.sessions.value.first { it.id == sid }.outputTokens
+
+            // Leave SessionScreen (unsubscribe) while keeping transcript + lastSeq
+            repo.close(sid)
+            delay(120)
+
+            repo.sendMessage(sid, "missed-while-away")
+            awaitUntil {
+                repo.sessions.value.firstOrNull { it.id == sid }?.let {
+                    it.status == "idle" && it.outputTokens > turn1Out
+                } == true
+            }
+
+            // Re-open triggers subscribe(afterSeq) -> events_delta recovery
+            repo.open(sid)
+            awaitUntil {
+                repo.items.value[sid].orEmpty().filterIsInstance<AssistantItem>().count { !it.streaming } == 2
+            }
+            val afterDelta = repo.items.value[sid].orEmpty()
+            assertTrue(afterDelta.filterIsInstance<UserItem>().any { it.text.contains("missed-while-away") })
+            assertTrue(afterDelta.filterIsInstance<AssistantItem>().any { it.text.contains("missed-while-away") })
+
+            // Subsequent live turn works cleanly on top of recovered state
+            repo.sendMessage(sid, "live-after-delta")
+            awaitUntil {
+                repo.items.value[sid].orEmpty().filterIsInstance<AssistantItem>().count { !it.streaming } == 3
+            }
+            val finalAssistant = repo.items.value[sid].orEmpty().filterIsInstance<AssistantItem>().last()
+            assertTrue(finalAssistant.text.contains("live-after-delta"))
+
+            // Turn with update_steps populates SessionSummary.steps, Repository.steps, and ToolItem summary
+            val turn3Out = repo.sessions.value.first { it.id == sid }.outputTokens
+            repo.sendMessage(sid, "update-steps-demo")
+            awaitUntil {
+                repo.sessions.value.firstOrNull { it.id == sid }?.let {
+                    it.status == "idle" && it.outputTokens > turn3Out && it.steps.size == 3
+                } == true
+            }
+            val stepsSession = repo.sessions.value.first { it.id == sid }
+            assertEquals(listOf("Inspect target", "Patch bridge", "Run tests"), stepsSession.steps.map { it.title })
+            assertTrue(stepsSession.steps.all { it.isDone })
+            assertEquals(stepsSession.steps, repo.steps.value[sid])
+            assertTrue(
+                repo.items.value[sid].orEmpty().filterIsInstance<ToolItem>().any {
+                    it.name == "update_steps" && it.summary.contains("3/3 steps")
+                },
+            )
+
+            // Next user turn clears stale steps
+            repo.sendMessage(sid, "clear-steps-next-turn")
+            awaitUntil {
+                repo.sessions.value.firstOrNull { it.id == sid }?.let {
+                    it.status == "idle" && it.outputTokens > stepsSession.outputTokens && it.steps.isEmpty()
+                } == true
+            }
+            assertTrue(repo.steps.value[sid].orEmpty().isEmpty())
+
+            // Skill discovery, start(..., skill = ...), and setSkill() pinning
+            File(demoRepo, ".agents/skills/opus-explainer/SKILL.md").apply {
+                parentFile?.mkdirs()
+                writeText(
+                    """
+                    |---
+                    |name: opus-explainer
+                    |description: >-
+                    |  Opus 5.5 physics explainer animation skill.
+                    |---
+                    |# Opus Explainer
+                    """.trimMargin(),
+                )
+            }
+            val loadedSkills = repo.loadSkills(cwd = demoRepo.path)
+            val opusSkill = loadedSkills.firstOrNull { it.name == "opus-explainer" }
+            assertNotNull(opusSkill)
+            assertEquals("workspace", opusSkill!!.scope)
+            assertTrue(opusSkill.description.contains("Opus 5.5 physics explainer"))
+            assertTrue(repo.skills.value.any { it.name == "opus-explainer" })
+
+            val skillSid = repo.start(demoRepo.path, "render circuit animation", "bypassPermissions", null, null, skill = "opus-explainer")!!
+            awaitUntil {
+                repo.sessions.value.firstOrNull { it.id == skillSid }?.status == "idle" &&
+                    repo.items.value[skillSid].orEmpty().filterIsInstance<AssistantItem>().any { !it.streaming }
+            }
+            val skillSession = repo.sessions.value.first { it.id == skillSid }
+            assertEquals("opus-explainer", skillSession.skill)
+            val skillUserBubble = repo.items.value[skillSid].orEmpty().filterIsInstance<UserItem>().last().text
+            assertEquals("render circuit animation", skillUserBubble)
+            val skillAssistant = repo.items.value[skillSid].orEmpty().filterIsInstance<AssistantItem>().last().text
+            assertTrue(skillAssistant.contains("[Selected Skill: opus-explainer]"))
+            assertTrue(skillAssistant.contains(".agents/skills/opus-explainer/SKILL.md"))
+
+            repo.setSkill(skillSid, "")
+            awaitUntil {
+                repo.sessions.value.firstOrNull { it.id == skillSid }?.skill == null
             }
 
             repo.client.disconnect()
