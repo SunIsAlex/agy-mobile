@@ -22,6 +22,15 @@ import {
   resolveCatalogModelQuery,
 } from '../model-catalog.mjs';
 import {
+  EXTRA_HELP_FOOTER,
+  PRINT_MODE_SLASH_RE,
+  formatCliSubcommandReply,
+  parseCliSubcommandSlash,
+} from '../slash-commands.mjs';
+import { CancelController } from '../cancel-controller.mjs';
+import { processClock, signalToolsSince } from '../keeper-process.mjs';
+import { searchSessions as searchSessionEntries } from '../session-search.mjs';
+import {
   adcConfigured,
   effectiveBucketForModel,
   estimateApiCostUsd,
@@ -50,6 +59,7 @@ import {
 } from './host-tools.mjs';
 import { mapAppModeToAcpMode, resolveAcpModelSelection } from './acp-client.mjs';
 import { SWARM_DIRECTIVE, SWARM_TOOLS, readSwarmState } from './swarm.mjs';
+import { buildElicitationResult, elicitationParamsToQuestions } from '../acp-elicitation.mjs';
 
 function parseToolInput(raw) {
   if (!raw || typeof raw !== 'object') return {};
@@ -160,6 +170,8 @@ class SessionRuntime {
     return any;
   }
 }
+
+const ACP_OUTPUT = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update']);
 
 export class SessionManager {
   constructor({
@@ -343,6 +355,18 @@ export class SessionManager {
       .map((s) => this.summary(s));
   }
 
+  async searchSessions(query, { limit, scope, cwd } = {}) {
+    const clean = String(query ?? '').trim();
+    if (!clean) return [];
+    const entries = [...this.sessions.values()]
+      .filter((s) => !s.archived)
+      .map((s) => ({
+        summary: this.summary(s),
+        loadEvents: (terms) => this.store.findSearchableEvents(s.id, terms),
+      }));
+    return searchSessionEntries(entries, clean, { limit, scope, cwd });
+  }
+
   summary(s) {
     const swarm = readSwarmState(this.paths.agyDataDir, s.cliSessionId ?? s.id)?.summary ?? null;
     const route = this.resolveRoute(s);
@@ -373,6 +397,7 @@ export class SessionManager {
       ports: s.ports ?? [],
       swarmMode: Boolean(s.swarmMode),
       ...(swarm ? { swarm } : {}),
+      stopping: Boolean(s.cancel?.cancelling && s.status !== 'stopped' && !s.queue.length),
     };
   }
 
@@ -692,7 +717,25 @@ export class SessionManager {
       text = arg;
     }
 
-    if (!saved.length && /^\/(usage|quota|credits|models|agents|skills|permissions|effort|help|config|changelog)(\s|$)/i.test(trimmed)) {
+    if (!saved.length && /^\/(mcp|plugins?)(\s|$)/i.test(trimmed)) {
+      this.recordUserAndAck(s, text, [], options.clientMsgId);
+      let parsed = null;
+      try {
+        parsed = parseCliSubcommandSlash(trimmed);
+      } catch (e) {
+        const msg = String(e?.message || e || 'Invalid command syntax');
+        this.commitEvent(s, { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: msg }] } });
+        this.commitEvent(s, { type: 'result', subtype: 'error', is_error: true, result: msg });
+        this.setStatus(s, 'idle', 'Waiting for you');
+        return;
+      }
+      if (parsed) {
+        this.runCliSubcommandSlash(s, trimmed, parsed);
+        return;
+      }
+    }
+
+    if (!saved.length && PRINT_MODE_SLASH_RE.test(trimmed)) {
       this.recordUserAndAck(s, text, [], options.clientMsgId);
       this.runCliSlashCommand(s, trimmed);
       return;
@@ -756,7 +799,18 @@ export class SessionManager {
     if (clientMsgId) this.store.recordClientMsg(s.id, clientMsgId, res.seq);
   }
 
+  /** Shares a start already under way: a cancelled turn leaves its own running for the next one. */
   async ensureAcpSession(s, route) {
+    while (s.starting) {
+      if (s.starting.billing === route.billing) return s.starting.promise;
+      await s.starting.promise.catch(() => {});
+    }
+    const starting = { billing: route.billing, promise: this.startAcpSession(s, route) };
+    s.starting = starting;
+    try { return await starting.promise; } finally { if (s.starting === starting) s.starting = null; }
+  }
+
+  async startAcpSession(s, route) {
     const worker = await this.acpPool.getWorker(route.billing);
     if (s.boundWorker === worker && s.cliSessionId) {
       return worker;
@@ -796,6 +850,7 @@ export class SessionManager {
     worker.registerSession(s.cliSessionId, {
       onUpdate: (update) => this.onAcpUpdate(s, update),
       onPermission: (rpcId, params) => this.onAcpPermission(s, worker, rpcId, params),
+      onElicitation: (rpcId, params) => this.onAcpElicitation(s, worker, rpcId, params),
     });
 
     return worker;
@@ -853,6 +908,8 @@ export class SessionManager {
   onAcpUpdate(s, update) {
     const type = update?.sessionUpdate;
     if (!type) return;
+    // What was still on its way when the turn was cancelled.
+    if (ACP_OUTPUT.has(type) && !this.cancelFor(s).admit()) return;
     let turn = s.currentTurn;
     if (!turn && (type === 'agent_message_chunk' || type === 'tool_call' || type === 'tool_call_update')) {
       turn = {
@@ -867,7 +924,10 @@ export class SessionManager {
         cancelled: false,
         stopped: false,
         autonomousWakeup: true,
+        worker: s.boundWorker,
+        clock: processClock(),
       };
+      this.cancelFor(s).begin();
       s.currentTurn = turn;
       this.setStatus(s, 'working', 'Thinking');
     }
@@ -960,6 +1020,10 @@ export class SessionManager {
   }
 
   onAcpPermission(s, worker, rpcId, params) {
+    if (!this.cancelFor(s).admit()) {
+      worker.replyPermission(rpcId, { outcome: { outcome: 'cancelled' } });
+      return;
+    }
     const tc = params?.toolCall ?? {};
     const options = Array.isArray(params?.options) ? params.options : [];
     const name = tc.name || tc.title || 'Tool';
@@ -1019,10 +1083,56 @@ export class SessionManager {
     this.setStatus(s, 'needs_approval', `Approve ${name}`);
   }
 
-  answerPermission(s, requestId, decision, always = false) {
+  onAcpElicitation(s, worker, rpcId, params) {
+    if (!this.cancelFor(s).admit()) {
+      worker.replyElicitation(rpcId, { action: 'cancel' });
+      return;
+    }
+    if (s.currentTurn) this.flushTurnText(s, s.currentTurn);
+    const parsed = elicitationParamsToQuestions(params);
+    if (!parsed.questions.length) {
+      worker.replyElicitation(rpcId, { action: 'decline' });
+      return;
+    }
+    const requestId = `elicit-${rpcId}-${randomUUID().slice(0, 8)}`;
+    const controlReq = {
+      type: 'control_request',
+      request_id: requestId,
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'ask_question',
+        display_name: 'ask_question',
+        input: { questions: parsed.questions },
+      },
+    };
+    s.pending.set(requestId, { kind: 'elicitation', rpcId, worker, parsed, controlReq });
+    this.commitEvent(s, controlReq, `perm:${requestId}`);
+    this.broadcast({ ev: 'approval', sid: s.id, title: s.title, request: controlReq });
+    this.setStatus(s, 'needs_approval', parsed.questions[0]?.question?.slice(0, 120) || 'AGY has a question');
+  }
+
+  answerPermission(s, requestId, decision, always = false, _message = null, answers = null) {
     const entry = s.pending.get(requestId);
     if (!entry) return false;
     s.pending.delete(requestId);
+    if (entry.kind === 'elicitation') {
+      const result = buildElicitationResult(entry.parsed, decision, answers);
+      entry.worker.replyElicitation(entry.rpcId, result);
+      this.commitEvent(s, {
+        type: 'bridge',
+        subtype: 'permission_answer',
+        request_id: requestId,
+        decision: result.action === 'accept' ? 'allow' : 'deny',
+        always: false,
+      }, `perm_ans:${requestId}`);
+      if (s.pending.size === 0 && s.currentTurn) {
+        this.setStatus(s, 'working', result.action === 'accept' ? 'Answered' : 'Skipped');
+      } else {
+        this.persist(s);
+        this.broadcast({ ev: 'session', session: this.summary(s) });
+      }
+      return true;
+    }
     const opt = decision === 'allow' ? entry.pickAllow(always) : entry.pickReject(always);
     entry.worker.replyPermission(entry.rpcId, opt
       ? { outcome: { outcome: 'selected', optionId: opt.optionId } }
@@ -1059,7 +1169,8 @@ export class SessionManager {
 
   cancelAllPending(s) {
     for (const [reqId, entry] of s.pending.entries()) {
-      entry.worker.replyPermission(entry.rpcId, { outcome: { outcome: 'cancelled' } });
+      if (entry.kind === 'elicitation') entry.worker.replyElicitation(entry.rpcId, { action: 'cancel' });
+      else entry.worker.replyPermission(entry.rpcId, { outcome: { outcome: 'cancelled' } });
       this.commitEvent(s, { type: 'control_cancel_request', request_id: reqId }, `perm_cancel:${reqId}`);
       this.broadcast({ ev: 'approval_done', sid: s.id, requestId: reqId });
     }
@@ -1112,41 +1223,28 @@ export class SessionManager {
       hadText: false,
       cancelled: false,
       stopped: false,
+      worker: null,
+      clock: processClock(),
     };
     s.currentTurn = turn;
     this.setStatus(s, 'working', 'Thinking');
 
-    let worker = null;
+    const cancel = this.cancelFor(s);
+    const token = cancel.begin();
     try {
-      worker = await this.ensureAcpSession(s, route);
-      if (!turn.cancelled && !turn.stopped && !s.archived) {
-        await this.applySessionOptions(s, worker, route);
+      // Cancelled while starting: agy never hears of the prompt.
+      let res = { stopReason: 'cancelled' };
+      const ready = await cancel.guard(this.ensureAcpSession(s, route), token, 'start');
+      const set = ready.cancelled ? ready : await cancel.guard(this.applySessionOptions(s, ready.value, route), token, 'start');
+      if (!set.cancelled && !token.cancelled && !s.archived) {
+        turn.worker = ready.value;
+        res = (await cancel.guard(turn.worker.prompt(s.cliSessionId, promptBlocks), token)).value ?? res;
       }
-      const res = (turn.cancelled || turn.stopped || s.archived)
-        ? { stopReason: 'cancelled' }
-        : await worker.prompt(s.cliSessionId, promptBlocks);
       this.flushTurnText(s, turn);
       this.cancelAllPending(s);
 
-      if (turn.stopped || s.archived) {
-        this.closeUnfinishedTools(s, turn, 'Stopped', true);
-        s.currentTurn = null;
-        if (!s.archived) this.setStatus(s, 'stopped', 'Stopped');
-        return;
-      }
-
-      if (turn.cancelled || res?.stopReason === 'cancelled') {
-        this.closeUnfinishedTools(s, turn, 'Interrupted', true);
-        this.commitEvent(s, {
-          type: 'result',
-          subtype: 'cancelled',
-          is_error: false,
-          result: 'Interrupted',
-          duration_ms: Date.now() - turn.startedAt,
-        }, `${turnId}:result`);
-        s.currentTurn = null;
-        this.setStatus(s, 'idle', 'Interrupted');
-        await this.drainQueue(s);
+      if (turn.stopped || turn.cancelled || s.archived || res?.stopReason === 'cancelled') {
+        await this.finishCancelledTurn(s, turn);
         return;
       }
 
@@ -1213,17 +1311,8 @@ export class SessionManager {
     } catch (err) {
       this.flushTurnText(s, turn);
       this.cancelAllPending(s);
-      if (turn.stopped || s.archived) {
-        this.closeUnfinishedTools(s, turn, 'Stopped', true);
-        s.currentTurn = null;
-        if (!s.archived) this.setStatus(s, 'stopped', 'Stopped');
-        return;
-      }
-      if (turn.cancelled) {
-        this.closeUnfinishedTools(s, turn, 'Interrupted', true);
-        s.currentTurn = null;
-        this.setStatus(s, 'idle', 'Interrupted');
-        await this.drainQueue(s);
+      if (turn.stopped || turn.cancelled || s.archived) {
+        await this.finishCancelledTurn(s, turn);
         return;
       }
 
@@ -1385,9 +1474,32 @@ export class SessionManager {
     else delete env.GEMINI_API_KEY;
 
     execFile(this.paths.claudeBin, ['-p', command, '--output-format', 'text'], { cwd: s.cwd, env, timeout: 15_000 }, (err, stdout, stderr) => {
-      const text = (stdout || stderr || err?.message || 'Done').trim();
+      let text = (stdout || stderr || err?.message || 'Done').trim();
+      if (!err && /^\/help(\s|$)/i.test(command.trim())) {
+        text = `${text}${EXTRA_HELP_FOOTER}`;
+      }
       this.commitEvent(s, { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } });
       this.commitEvent(s, { type: 'result', subtype: err ? 'error' : 'success', is_error: Boolean(err), result: '' });
+      this.setStatus(s, 'idle', 'Done');
+    });
+  }
+
+  runCliSubcommandSlash(s, rawCommand, parsed) {
+    this.setStatus(s, 'working', rawCommand);
+    const env = {
+      ...process.env,
+      AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+      ...(process.env.CCM_AGY_DIR ? { ANTIGRAVITY_APP_DATA_DIR: this.paths.agyDataDir } : {}),
+    };
+    execFile(this.paths.claudeBin, parsed.args, { cwd: s.cwd, env, timeout: 30_000 }, (err, stdout, stderr) => {
+      const isError = Boolean(err);
+      const text = formatCliSubcommandReply(parsed, stdout, stderr, isError);
+      if (!isError && parsed.mutating && !s.currentTurn) {
+        s.boundWorker = null;
+        this.acpPool.recycle();
+      }
+      this.commitEvent(s, { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } });
+      this.commitEvent(s, { type: 'result', subtype: isError ? 'error' : 'success', is_error: isError, result: text });
       this.setStatus(s, 'idle', 'Done');
     });
   }
@@ -1513,34 +1625,110 @@ export class SessionManager {
     this.setStatus(s, s.status === 'stopped' || s.status === 'error' ? 'idle' : s.status);
   }
 
-  async interrupt(s) {
+  cancelFor(s) {
+    s.cancel ??= new CancelController({
+      onNudge: () => this.nudgeCancel(s),
+      onForce: (reason) => this.forceStopTurn(s, reason),
+      onQuiet: () => { void this.finishCancelledTurn(s, s.currentTurn); },
+    });
+    return s.cancel;
+  }
+
+  /**
+   * Ends the current turn: at once for the user, and for agy as soon as it lets go, by force if it
+   * doesn't (see CancelController). [force], or asking again, skips the wait.
+   */
+  async interrupt(s, { force = false } = {}) {
     s.queue.length = 0;
+    const turn = s.currentTurn;
+    if (!turn) {
+      this.cancelAllPending(s);
+      this.broadcast({ ev: 'session', session: this.summary(s) }); // the app is behind
+      return;
+    }
+    if (turn.cancelled || turn.stopped) {
+      this.cancelFor(s).request({ force });
+      return;
+    }
+    turn.cancelled = true;
+    this.cancelTurn(s, turn, 'Interrupted', { force });
+    if (s.currentTurn === turn) this.setStatus(s, 'working', 'Stopping…');
+  }
+
+  /** Tells agy, finishes the turn in the transcript and starts waiting for agy to let go of it. */
+  cancelTurn(s, turn, reason, { force = false } = {}) {
+    turn.worker?.cancel(s.cliSessionId); // before the replies, or agy would carry on from those
     this.cancelAllPending(s);
-    if (s.currentTurn) {
-      s.currentTurn.cancelled = true;
+    this.commitCancelled(s, turn, reason);
+    this.cancelFor(s).request({ force, awaitReply: !turn.autonomousWakeup });
+  }
+
+  commitCancelled(s, turn, reason) {
+    this.flushTurnText(s, turn);
+    this.closeUnfinishedTools(s, turn, reason, true);
+    this.commitEvent(s, {
+      type: 'result',
+      subtype: 'cancelled',
+      is_error: false,
+      result: reason,
+      duration_ms: Date.now() - turn.startedAt,
+    }, `${turn.turnId}:result`);
+  }
+
+  /** agy hasn't reacted: it may have missed the cancel, or be waiting on a command it started. */
+  nudgeCancel(s) {
+    const turn = s.currentTurn;
+    if (!turn?.worker) return;
+    turn.worker.cancel(s.cliSessionId);
+    // The worker is shared, so only a turn that has it to itself can tell which commands are its own.
+    if (turn.worker.activeTurns.size <= 1) signalToolsSince(turn.worker.pid, turn.clock, 'SIGTERM');
+  }
+
+  /** Leaves agy's process behind; the next message resumes the session in another. */
+  forceStopTurn(s, reason) {
+    const turn = s.currentTurn;
+    if (turn?.worker) {
+      if (s.boundWorker === turn.worker) s.boundWorker = null;
+      this.acpPool.retire(turn.worker, s.cliSessionId);
+      this.commitEvent(s, {
+        type: 'bridge',
+        subtype: 'note',
+        message: reason === 'timeout' ? 'AGY did not stop in time, so its process was ended. The task continues with your next message.'
+          : "AGY's process was ended. The task continues with your next message.",
+      });
     }
-    if (s.boundWorker?.alive && s.cliSessionId) {
-      await s.boundWorker.cancel(s.cliSessionId);
-    }
+    if (turn?.autonomousWakeup) void this.finishCancelledTurn(s, turn);
+    else this.cancelFor(s).settle(); // releases executeTurn(), which finishes the turn
+  }
+
+  /** agy is done with a cancelled or stopped turn, or gone. */
+  async finishCancelledTurn(s, turn) {
+    this.cancelFor(s).settle();
+    if (!turn || s.currentTurn !== turn) return;
+    if (!s.archived) this.commitCancelled(s, turn, turn.stopped ? 'Stopped' : 'Interrupted');
+    s.currentTurn = null;
+    if (s.archived) return;
+    if (turn.stopped && !s.queue.length) { this.setStatus(s, 'stopped', 'Stopped'); return; }
+    this.setStatus(s, 'idle', 'Interrupted');
+    await this.drainQueue(s);
   }
 
   async stop(s) {
     s.resumeAt = null;
     s.limitRetryMs = 0;
     s.queue.length = 0;
+    const turn = s.currentTurn;
+    const worker = s.boundWorker;
+    s.boundWorker = null;
+    if (turn && !turn.stopped) {
+      const cancelling = turn.cancelled;
+      turn.stopped = true;
+      if (!cancelling) this.cancelTurn(s, turn, 'Stopped');
+    }
     this.cancelAllPending(s);
-    const hadTurn = Boolean(s.currentTurn);
-    if (s.currentTurn) {
-      s.currentTurn.stopped = true;
-    }
-    if (s.boundWorker?.alive && s.cliSessionId) {
-      if (hadTurn) {
-        try { await s.boundWorker.cancel(s.cliSessionId); } catch {}
-      }
-      try { await s.boundWorker.closeSession(s.cliSessionId); } catch {}
-      s.boundWorker = null;
-    }
     this.setStatus(s, 'stopped', 'Stopped');
+    // Not waited for: a stuck agy wouldn't answer.
+    if (worker?.alive && s.cliSessionId) void worker.closeSession(s.cliSessionId);
   }
 
   async archive(s) {

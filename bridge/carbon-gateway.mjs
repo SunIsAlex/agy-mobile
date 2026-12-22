@@ -31,6 +31,14 @@ export const NEON_MODELS = [
   'gemini-4-neon-high',
 ];
 
+export const HELIUM_MODELS = [
+  'gemini-helium',
+  'gemini-helium-low',
+  'gemini-helium-medium',
+  'gemini-helium-high',
+  'gemini-helium-xhigh',
+];
+
 const EXTRA_GEMINI_MODELS = [
   'gemini-4-argon',
   'gemini-4-argon-low',
@@ -53,17 +61,25 @@ export const GATEWAY_MODELS = [
   ...CARBON_MODELS,
   ...HYDROGEN_MODELS,
   ...NEON_MODELS,
+  ...HELIUM_MODELS,
   ...EXTRA_GEMINI_MODELS,
 ];
 
+function canonicalUpstreamBase(base) {
+  if (base === 'gemini-4-helium') return 'gemini-helium';
+  return base;
+}
+
 function display(id) {
-  const variantMatch = id.match(/^(.*)-(low|medium|high)$/);
+  const variantMatch = id.match(/^(.*)-(low|medium|high|xhigh)$/);
   const base = variantMatch ? variantMatch[1] : id;
   const variant = variantMatch ? variantMatch[2] : null;
   const names = {
     'gemini-4-carbon': 'Gemini 4 Carbon',
     'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
     'gemini-4-neon': 'Gemini 4 Neon',
+    'gemini-helium': 'Gemini Helium',
+    'gemini-4-helium': 'Gemini Helium',
     'gemini-4-argon': 'Gemini 4 Argon',
     'gemini-3.8-flash': 'Gemini 3.8 Flash',
     'gemini-3.7-flash': 'Gemini 3.7 Flash',
@@ -143,9 +159,10 @@ export function startCarbonGateway({
     } catch (e) {
       return send(400, { error: { code: 400, message: String(e.message), status: 'INVALID_ARGUMENT' } });
     }
-    const variantMatch = model.match(/^(gemini-.+)-(low|medium|high)$/);
-    const base = variantMatch ? variantMatch[1] : model;
-    const variant = variantMatch ? variantMatch[2] : null;
+    const variantMatch = model.match(/^(gemini-.+)-(low|medium|high|xhigh)$/);
+    const base = canonicalUpstreamBase(variantMatch ? variantMatch[1] : model);
+    const rawVariant = variantMatch ? variantMatch[2] : null;
+    const variant = rawVariant === 'xhigh' ? 'high' : rawVariant;
     if (body) {
       try {
         const parsed = JSON.parse(body);
@@ -167,11 +184,19 @@ export function startCarbonGateway({
     const query = `${url.search ? `${url.search}&` : '?'}key=${encodeURIComponent(key)}`;
     const targetUrl = `${upstreamBaseUrl.replace(/\/$/, '')}/v1beta/models/${base}:${verb}${query}`;
     let totalTimer = null;
+    let streamController = null;
+    // agy drops its request when a turn is cancelled; drop ours too, whatever it is waiting for,
+    // so the model stops generating (and billing).
+    const onClientGone = () => {
+      if (!res.writableFinished) streamController?.abort(new Error('Client disconnected'));
+    };
+    res.on('close', onClientGone);
     try {
       let upstream = null;
-      let streamController = null;
       for (let attempt = 1; attempt <= 2; attempt++) {
+        if (res.destroyed) return;
         const controller = new AbortController();
+        streamController = controller;
         let timedOutHeaders = false;
         const headerTimer = setTimeout(() => {
           timedOutHeaders = true;
@@ -192,7 +217,6 @@ export function startCarbonGateway({
             continue;
           }
           upstream = candidate;
-          streamController = controller;
           break;
         } catch (err) {
           clearTimeout(headerTimer);
@@ -222,6 +246,7 @@ export function startCarbonGateway({
       }
       if (!res.writableEnded && !res.destroyed) res.end();
     } catch (e) {
+      if (res.destroyed) return;
       if (res.headersSent || res.writableEnded) {
         log(`carbon gateway stream aborted: ${e.message}`);
         res.destroy();

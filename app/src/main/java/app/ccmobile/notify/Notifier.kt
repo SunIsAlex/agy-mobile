@@ -156,7 +156,7 @@ object Notifier {
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setContentIntent(openSessionIntent(context, session.id))
             .addAction(
-                0, "Interrupt",
+                0, if (session.stopping) "Force stop" else "Interrupt",
                 PendingIntent.getBroadcast(
                     context, ("interrupt" + session.id).hashCode(), InterruptReceiver.intent(context, session.id),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,

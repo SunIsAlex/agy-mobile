@@ -145,6 +145,7 @@ export class EventStore {
       bumpSessionSeq: this.db.prepare('UPDATE sessions SET last_seq = ?, updated_at = MAX(updated_at, ?) WHERE id = ?'),
       getEventsAfter: this.db.prepare('SELECT seq, payload_json FROM events WHERE session_id = ? AND seq > ? ORDER BY seq ASC'),
       getAllEvents: this.db.prepare('SELECT seq, payload_json FROM events WHERE session_id = ? ORDER BY seq ASC'),
+      getSearchableEvents: this.db.prepare("SELECT seq, payload_json FROM events WHERE session_id = ? AND event_type IN ('user', 'assistant', 'bridge') ORDER BY seq ASC"),
       hasClientMsg: this.db.prepare('SELECT seq FROM client_msgs WHERE session_id = ? AND client_msg_id = ?'),
       insertClientMsg: this.db.prepare(
         'INSERT OR IGNORE INTO client_msgs (session_id, client_msg_id, seq, created_at) VALUES (?, ?, ?, ?)'
@@ -271,6 +272,26 @@ export class EventStore {
       try { this.db.exec('ROLLBACK'); } catch {}
       throw e;
     }
+  }
+
+  findSearchableEvents(sessionId, terms) {
+    if (!Array.isArray(terms) || !terms.length) return [];
+    const rows = this.stmts.getSearchableEvents.all(sessionId);
+    const out = [];
+    for (const row of rows) {
+      const raw = row.payload_json;
+      if (!raw || raw.length > 250_000) continue;
+      const lower = raw.toLowerCase();
+      if (!terms.some((t) => lower.includes(t))) continue;
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          if (typeof parsed.seq !== 'number') parsed.seq = row.seq;
+          out.push(parsed);
+        }
+      } catch {}
+    }
+    return out;
   }
 
   hasClientMsg(sessionId, clientMsgId) {

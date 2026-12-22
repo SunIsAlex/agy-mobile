@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
@@ -24,6 +25,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 
 private class ByteLruCache(private val maxBytes: Int) {
     private val map = LinkedHashMap<String, ByteArray>(16, 0.75f, true)
@@ -62,6 +64,9 @@ data class SwarmBoardState(
  * notification service and the UI share one connection. Call from the main thread.
  */
 private const val OUTDATED_BRIDGE = "This bridge is too old to log in from the app. Restart it to update it."
+
+/** How long events may hold the main thread before other work gets a turn. */
+private const val EVENT_SLICE_NS = 4_000_000L
 
 class Repository(private val scope: CoroutineScope, val settings: Settings) {
     val client = BridgeClient(scope)
@@ -113,6 +118,8 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
     val steps: StateFlow<Map<String, List<StepItem>>> = _steps.asStateFlow()
     private val _errors = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val errors: SharedFlow<String> = _errors
+    private val _bridgeStartEvents = MutableSharedFlow<BridgeStartOutcome>(extraBufferCapacity = 8)
+    val bridgeStartEvents: SharedFlow<BridgeStartOutcome> = _bridgeStartEvents
 
     /** True while an activity is visible; approval notifications are held back then. */
     val foreground = MutableStateFlow(false)
@@ -133,6 +140,9 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
     private val open = mutableSetOf<String>()
     // Picked but unsent attachments, by task id like Settings.draft; memory only, as they can be megabytes.
     private val draftAttachments = HashMap<String, SnapshotStateList<PendingAttachment>>()
+    private val stops = StopTracker()
+    /** Tasks the user has just stopped, before the bridge has said so. See also SessionSummary.stopping. */
+    val stopping: StateFlow<Set<String>> = stops.stopping
     private var nextRef = 1
     private val waiting = HashMap<Int, CompletableDeferred<JsonObject?>>()
     private val quietRefs = mutableSetOf<Int>()
@@ -141,7 +151,18 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
         scope.launch { for ((id, data) in termInputs) send("term_input", "id" to id, "data" to data) }
         // Subscribed before any connection exists: the bridge sends its task list right after hello,
         // and an event emitted before anyone collects is lost (that left the task list nearly empty).
-        scope.launch(start = CoroutineStart.UNDISPATCHED) { client.events.collect(::onEvent) }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            // collect() doesn't give up the thread while events are waiting, so a burst of output would
+            // keep taps (Stop, above all) and frames waiting until it had all been handled.
+            var sliceStart = System.nanoTime()
+            client.events.collect { ev ->
+                onEvent(ev)
+                if (System.nanoTime() - sliceStart > EVENT_SLICE_NS) {
+                    yield()
+                    sliceStart = System.nanoTime()
+                }
+            }
+        }
         scope.launch {
             client.state.collect { state ->
                 when (state) {
@@ -156,6 +177,7 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
                     }
                     is ConnState.Failed, ConnState.Idle -> {
                         gapResyncing.clear()
+                        stops.clearAll()
                         _auth.value = null
                         val pending = waiting.values.toList()
                         waiting.clear()
@@ -240,6 +262,32 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
         if (reply.str("ev") != "models") return false
         applyModelsEvent(reply)
         return true
+    }
+
+    /** Full-text search across all saved sessions and their transcripts on the bridge. */
+    suspend fun searchSessions(
+        query: String,
+        scope: String = "all",
+        limit: Int = 40,
+    ): Result<List<SearchSessionHit>> {
+        val clean = query.trim()
+        if (clean.isEmpty()) return Result.success(emptyList())
+        val reply = call(
+            "search_sessions",
+            quiet = true,
+            "query" to clean,
+            "scope" to scope,
+            "limit" to limit,
+            timeoutMs = 15_000,
+        ) ?: return Result.failure(Exception("The bridge didn't answer."))
+        if (reply.str("ev") == "error") {
+            return Result.failure(Exception(reply.str("message") ?: "Search failed."))
+        }
+        val arr = reply.arr("results") ?: return Result.success(emptyList())
+        val parsed = runCatching {
+            arr.map { json.decodeFromJsonElement(SearchSessionHit.serializer(), it) }
+        }
+        return parsed
     }
 
     private fun loadCachedModels(): List<ModelInfo> {
@@ -535,7 +583,8 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
         attachments: List<PendingAttachment> = emptyList(),
         swarm: Boolean = false,
         skill: String? = null,
-    ) =
+    ) {
+        stops.clear(sid) // the bridge runs this next, so Stop is about a new turn from here
         fire(
             "send",
             "sid" to sid,
@@ -545,6 +594,7 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
             "attachments" to attachmentsJson(attachments),
             "clientMsgId" to UUID.randomUUID().toString(),
         )
+    }
 
     fun loadSwarmBoard(sid: String) {
         _swarmBoards.update { it + (sid to (it[sid] ?: SwarmBoardState()).copy(loading = true)) }
@@ -566,7 +616,24 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
     }
     fun setAutoContinue(sid: String, on: Boolean) = fire("auto_continue", "sid" to sid, "on" to on)
     fun reportError(message: String) { _errors.tryEmit(message) }
-    fun interrupt(sid: String) = fire("interrupt", "sid" to sid)
+    fun finishBridgeStart(kind: BridgeKind, ok: Boolean) { _bridgeStartEvents.tryEmit(BridgeStartOutcome(kind, ok)) }
+
+    /** Stops the current turn; called again while it is still stopping, ends AGY's process by force. */
+    fun interrupt(sid: String) {
+        val tap = stops.tap(sid, bridgeStopping = _sessions.value.any { it.id == sid && it.stopping })
+        if (tap == StopTracker.Tap.Ignore) return
+        val force = tap == StopTracker.Tap.Force
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            // Bridges that don't know "force" ignore it.
+            if (!send("interrupt", "sid" to sid, "force" to force.takeIf { it })) {
+                stops.clear(sid)
+                _errors.tryEmit("Not connected to the bridge.")
+            } else if (!force) {
+                delay(StopTracker.CONFIRM_MS)
+                stops.expire(sid)
+            }
+        }
+    }
     fun setMode(sid: String, mode: String) = fire("mode", "sid" to sid, "mode" to mode)
     /** Changes model from the next turn; blank goes back to the default model. */
     fun setModel(sid: String, model: String) = fire("model", "sid" to sid, "model" to model.ifBlank { null })
@@ -604,8 +671,9 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
 
     // ---- wire ----
 
+    /** Hands [op] to the writer before returning, however busy the main thread is, and in call order. */
     private fun fire(op: String, vararg fields: Pair<String, Any?>) {
-        scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             if (!send(op, *fields)) _errors.tryEmit("Not connected to the bridge.")
         }
     }
@@ -655,14 +723,18 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
                 _roots.value = ev.arr("roots").orEmpty().mapNotNull { (it as? JsonPrimitive)?.content }
                 bridgeCapabilities = ev.arr("capabilities").orEmpty().mapNotNull { (it as? JsonPrimitive)?.content }.toSet()
             }
-            "sessions" -> _sessions.value = json.decodeFromJsonElement(ListSerializer(SessionSummary.serializer()), ev["sessions"]!!)
-                .sortedByDescending { it.updatedAt }
+            "sessions" -> {
+                val list = json.decodeFromJsonElement(ListSerializer(SessionSummary.serializer()), ev["sessions"]!!)
+                _sessions.value = list.sortedByDescending { it.updatedAt }
+                list.forEach(stops::onSession)
+            }
             "session" -> ev.obj("session")?.let {
                 val s = json.decodeFromJsonElement(SessionSummary.serializer(), it)
                 upsertSession(s)
                 if (s.pending == 0) _approvals.update { list -> list.filterNot { a -> a.sid == s.id } }
             }
             "removed" -> ev.str("sid")?.let { sid ->
+                stops.clear(sid)
                 _sessions.update { list -> list.filterNot { it.id == sid } }
                 _approvals.update { list -> list.filterNot { it.sid == sid } }
                 transcripts.remove(sid)
@@ -799,8 +871,9 @@ class Repository(private val scope: CoroutineScope, val settings: Settings) {
     private fun unwrapEventPayload(item: JsonObject): JsonObject =
         if (item.str("type") == null) (item.obj("msg") ?: item) else item
 
-    private fun upsertSession(s: SessionSummary) = _sessions.update { list ->
-        (list.filterNot { it.id == s.id } + s).sortedByDescending { it.updatedAt }
+    private fun upsertSession(s: SessionSummary) {
+        _sessions.update { list -> (list.filterNot { it.id == s.id } + s).sortedByDescending { it.updatedAt } }
+        stops.onSession(s)
     }
 
     private fun titleOf(sid: String) = _sessions.value.firstOrNull { it.id == sid }?.title ?: "Task"

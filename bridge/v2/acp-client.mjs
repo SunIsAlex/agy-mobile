@@ -3,15 +3,19 @@ import readline from 'node:readline';
 import { getGeminiApiKey } from './auth-quota.mjs';
 import { HYBRID_SPILLOVER_MODEL } from './config.mjs';
 import { applyProxyEnv } from './proxy.mjs';
+import { findDescendantPids } from '../keeper-process.mjs';
 import { parseAcpModelsList, resolveDynamicModelEffort } from '../model-catalog.mjs';
 
 export function mapAppModeToAcpMode(appMode) {
   switch (appMode) {
     case 'plan': return 'plan';
     case 'fast':
-    case 'acceptEdits': return 'accept-edits';
-    case 'auto':
-    case 'bypassPermissions': return 'auto';
+    case 'acceptEdits':
+    // YOLO (bypassPermissions) auto-approves all session/request_permission callbacks in the bridge;
+    // avoid ACP 'auto' mode because agy's 'auto' mode forces the Linux namespace terminal sandbox on,
+    // which fails with EINVAL (`fork/exec .../agy.bin: invalid argument`) on Android/Termux kernels.
+    case 'bypassPermissions': return 'accept-edits';
+    case 'auto': return 'auto';
     default: return 'default';
   }
 }
@@ -154,7 +158,11 @@ export class AcpWorker {
 
       await this.request('initialize', {
         protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          elicitation: { form: {} },
+        },
         clientInfo: { name: 'agy-mobile-bridge', version: '2.0.0' },
       });
       return this;
@@ -183,8 +191,20 @@ export class AcpWorker {
       return;
     }
 
-    // Server -> Client request (e.g., session/request_permission)
+    // Server -> Client request (e.g., session/request_permission, elicitation/create)
     if (msg.id !== undefined && msg.id !== null && msg.method) {
+      if (msg.method === 'elicitation/create') {
+        const sid = msg.params?.sessionId;
+        const h = sid ? this.sessionHandlers.get(sid) : null;
+        if (h?.onElicitation) {
+          Promise.resolve(h.onElicitation(msg.id, msg.params)).catch(() => {
+            this.replyElicitation(msg.id, { action: 'decline' });
+          });
+        } else {
+          this.replyElicitation(msg.id, { action: 'decline' });
+        }
+        return;
+      }
       if (msg.method === 'session/request_permission') {
         const sid = msg.params?.sessionId;
         const h = sid ? this.sessionHandlers.get(sid) : null;
@@ -239,6 +259,10 @@ export class AcpWorker {
   }
 
   replyPermission(rpcId, result) {
+    return this.writeRaw({ jsonrpc: '2.0', id: rpcId, result });
+  }
+
+  replyElicitation(rpcId, result) {
     return this.writeRaw({ jsonrpc: '2.0', id: rpcId, result });
   }
 
@@ -331,6 +355,16 @@ export class AcpWorker {
     }, 2000);
     killTimer.unref?.();
   }
+
+  /** Ends the process now, with everything it is running. */
+  forceKill() {
+    this.draining = true;
+    if (!this.proc || this.closed) return;
+    for (const pid of findDescendantPids(this.pid, { runtime: true }).reverse()) {
+      try { process.kill(pid, 'SIGKILL'); } catch {}
+    }
+    try { this.proc.kill('SIGKILL'); } catch {}
+  }
 }
 
 export class AcpPool {
@@ -391,6 +425,20 @@ export class AcpPool {
       this.drainingWorkers.add(w);
       w.drain();
     }
+  }
+
+  /**
+   * Takes [worker] out of use because [cliSessionId] is stuck in it: at once, unless it is also
+   * running other sessions' turns, which get to finish first.
+   */
+  retire(worker, cliSessionId) {
+    if (!worker || worker.closed) return;
+    if (this.slots.get(worker.billing) === worker) this.slots.delete(worker.billing);
+    this.drainingWorkers.add(worker);
+    worker.unregisterSession(cliSessionId);
+    worker.activeTurns.delete(cliSessionId);
+    worker.draining = true;
+    if (worker.activeTurns.size === 0) worker.forceKill();
   }
 
   shutdown() {

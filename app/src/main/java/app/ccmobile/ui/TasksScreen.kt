@@ -83,7 +83,7 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun TasksScreen(
-    repository: Repository, onOpen: (String) -> Unit, onSettings: () -> Unit, onUsage: () -> Unit,
+    repository: Repository, onOpen: (String) -> Unit, onSearch: () -> Unit, onSettings: () -> Unit, onUsage: () -> Unit,
     onProcesses: () -> Unit, onTerminal: () -> Unit,
 ) {
     val sessions by repository.sessions.collectAsStateWithLifecycle()
@@ -189,6 +189,7 @@ fun TasksScreen(
                 onNewFolder = { newFolder = true }.takeIf { conn is ConnState.Connected && roots.isNotEmpty() },
                 modifier = Modifier.weight(1f),
             )
+            IconBtn(R.drawable.ic_search, "Search sessions", onSearch)
             // Tinted when the selected model's plan limit is nearly used, so it shows before a task stalls on it.
             val now = System.currentTimeMillis()
             val activeWindows = limits?.windows?.filter { it.resetsAt <= 0 || it.resetsAt > now }.orEmpty()

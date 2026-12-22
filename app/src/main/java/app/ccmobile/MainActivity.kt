@@ -43,7 +43,12 @@ import app.ccmobile.ui.applyTheme
 
 sealed interface Screen {
     data object Tasks : Screen
-    data class Session(val sid: String) : Screen
+    data object Search : Screen
+    data class Session(
+        val sid: String,
+        val searchQuery: String? = null,
+        val searchSnippet: String? = null,
+    ) : Screen
     data class Diff(val sid: String) : Screen
     data object Settings : Screen
     data object Usage : Screen

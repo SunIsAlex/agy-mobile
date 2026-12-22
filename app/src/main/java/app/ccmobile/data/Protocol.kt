@@ -88,6 +88,8 @@ data class SessionSummary(
     val steps: List<StepItem> = emptyList(),
     /** Pinned skill name for this session (e.g. "science-explainer-video"), or null for auto. */
     val skill: String? = null,
+    /** The user stopped the turn and AGY hasn't let go of it yet (bridges with "force_interrupt"). */
+    val stopping: Boolean = false,
 ) {
     val isActive: Boolean get() = status == "working" || status == "needs_approval"
     /** Not finished: working, waiting for approval, paused by a usage limit, running background work, or active swarm. */
@@ -107,6 +109,34 @@ data class ClaudeSession(
     val updatedAt: Long = 0,
 ) {
     val repoName: String get() = cwd.trimEnd('/').substringAfterLast('/')
+}
+
+/** One matching message snippet returned by the bridge's `search_sessions` op. */
+@Serializable
+data class SearchSnippet(
+    val role: String = "assistant",
+    val snippet: String = "",
+    val matchStart: Int = -1,
+    val matchEnd: Int = -1,
+    val seq: Long = 0,
+    val timestamp: String? = null,
+)
+
+/** One matching session returned by the bridge's `search_sessions` op. */
+@Serializable
+data class SearchSessionHit(
+    val sid: String,
+    val title: String = "",
+    val cwd: String = "",
+    val repoName: String = "",
+    val status: String = "idle",
+    val updatedAt: Long = 0,
+    val model: String? = null,
+    val titleMatched: Boolean = false,
+    val matchCount: Int = 0,
+    val matches: List<SearchSnippet> = emptyList(),
+) {
+    val displayRepo: String get() = repoName.ifBlank { cwd.trimEnd('/').substringAfterLast('/') }
 }
 
 /** One plan-limit window from the CLI's rate_limit_event or quota API. */

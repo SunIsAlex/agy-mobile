@@ -30,16 +30,27 @@ object UsageText {
     private val KNOWN_EFFORT_SUFFIX_RE = Regex("-(none|off|minimal|min|low|medium|med|high|xhigh|very-high|extra-high|max)$", RegexOption.IGNORE_CASE)
     private val ORCH_RE = Regex("^.+?-orchestrator(?:-(.+))?$", RegexOption.IGNORE_CASE)
 
-    /** Finds a [ModelInfo] matching [id] by base ID, raw variant ID, or `<base>-<effort>` suffix. */
-    fun findModel(id: String, catalog: List<ModelInfo>): ModelInfo? {
-        val clean = id.trim()
-        if (clean.isEmpty() || catalog.isEmpty()) return null
-        return catalog.firstOrNull { m ->
+    private fun geminiGenerationAlias(id: String): String? = when {
+        id.startsWith("gemini-4-", ignoreCase = true) -> "gemini-" + id.substring("gemini-4-".length)
+        id.startsWith("gemini-", ignoreCase = true) && id.length > "gemini-".length && !id["gemini-".length].isDigit() ->
+            "gemini-4-" + id.substring("gemini-".length)
+        else -> null
+    }
+
+    private fun findModelExact(clean: String, catalog: List<ModelInfo>): ModelInfo? =
+        catalog.firstOrNull { m ->
             m.id.equals(clean, ignoreCase = true) ||
                 m.rawIds.any { it.equals(clean, ignoreCase = true) } ||
                 m.efforts.any { it.variantId?.equals(clean, ignoreCase = true) == true } ||
                 m.efforts.any { clean.equals("${m.id}-${it.id}", ignoreCase = true) }
         }
+
+    /** Finds a [ModelInfo] matching [id] by base ID, raw variant ID, `<base>-<effort>` suffix, or Gemini generation alias. */
+    fun findModel(id: String, catalog: List<ModelInfo>): ModelInfo? {
+        val clean = id.trim()
+        if (clean.isEmpty() || catalog.isEmpty()) return null
+        return findModelExact(clean, catalog)
+            ?: geminiGenerationAlias(clean)?.let { findModelExact(it, catalog) }
     }
 
     private fun formatToken(part: String): String {
@@ -81,6 +92,7 @@ object UsageText {
         "gemini-neon-wtu-weekly" -> "Gemini 4 Neon" to "7-day WTU window"
         "gemini-carbon-wtu-weekly" -> "Gemini 4 Carbon" to "7-day WTU window"
         "gemini-argon-wtu-weekly" -> "Gemini 4 Argon" to "7-day WTU window"
+        "gemini-helium-wtu-weekly" -> "Gemini Helium" to "7-day WTU window"
         "3p-5h" -> "Claude & GPT" to "5-hour window"
         "3p-weekly" -> "Claude & GPT" to "7-day window"
         "five_hour" -> "Current session" to "5-hour window"
@@ -136,13 +148,17 @@ object UsageText {
                 windows.filter { it.id.contains("argon") }.ifEmpty { windows.filter { it.id.startsWith("gemini-") } }
             m.contains("neon") ->
                 windows.filter { it.id.contains("neon") }
-                    .ifEmpty { windows.filter { it.id.startsWith("gemini-") && !it.id.contains("argon") && !it.id.contains("carbon") } }
+                    .ifEmpty { windows.filter { it.id.startsWith("gemini-") && !it.id.contains("argon") && !it.id.contains("carbon") && !it.id.contains("helium") } }
+                    .ifEmpty { windows.filter { it.id.startsWith("gemini-") } }
+            m.contains("helium") ->
+                windows.filter { it.id.contains("helium") }
+                    .ifEmpty { windows.filter { it.id.startsWith("gemini-") && !it.id.contains("argon") && !it.id.contains("carbon") && !it.id.contains("neon") } }
                     .ifEmpty { windows.filter { it.id.startsWith("gemini-") } }
             m.startsWith("gemini-") ->
-                windows.filter { it.id.startsWith("gemini-") && !it.id.contains("argon") && !it.id.contains("carbon") && !it.id.contains("neon") }
+                windows.filter { it.id.startsWith("gemini-") && !it.id.contains("argon") && !it.id.contains("carbon") && !it.id.contains("neon") && !it.id.contains("helium") }
                     .ifEmpty { windows.filter { it.id.startsWith("gemini-") } }
             else ->
-                windows.filter { it.id.startsWith("gemini-") && !it.id.contains("argon") && !it.id.contains("carbon") && !it.id.contains("neon") }
+                windows.filter { it.id.startsWith("gemini-") && !it.id.contains("argon") && !it.id.contains("carbon") && !it.id.contains("neon") && !it.id.contains("helium") }
                     .ifEmpty { windows.filter { it.id.startsWith("gemini-") } }
                     .ifEmpty { windows.filter { !it.id.startsWith("3p-") } }
         }

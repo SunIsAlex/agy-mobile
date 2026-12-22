@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Fake `agy` binary supporting `agy acp` (JSON-RPC 2.0) and `auth status --json` / `-p /usage` for v2 tests.
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import readline from 'node:readline';
@@ -40,6 +41,28 @@ if (args[0] === 'models') {
     'gemini-pro-orchestrator        Orchestrator (Carbon)',
     'claude-opus-5-5-high           Claude Opus 5.5 (High)',
   ].join('\n'));
+  process.exit(0);
+}
+if (args[0] === 'mcp') {
+  const sub = args[1] || 'list';
+  recordLog({ event: 'mcp', args: args.slice(1) });
+  if (sub === 'list') {
+    console.log('NAME       TYPE   STATUS   COMMAND/URL\ncolab-mcp  stdio  enabled  /usr/bin/colab-mcp');
+  } else if (sub === '--help' || args.includes('--help')) {
+    console.log('Usage: agy mcp <subcommand>');
+  } else {
+    console.log(`MCP ${sub}: ${args.slice(2).join(' ')}`);
+  }
+  process.exit(0);
+}
+if (args[0] === 'plugin' || args[0] === 'plugins') {
+  const sub = args[1] || 'list';
+  recordLog({ event: 'plugin', args: args.slice(1) });
+  if (sub === 'list') {
+    console.log('No plugins installed.');
+  } else {
+    console.log(`Plugin ${sub}: ${args.slice(2).join(' ')}`);
+  }
   process.exit(0);
 }
 if (args[0] === '-p') {
@@ -84,6 +107,7 @@ const sessions = new Map();
 const pendingPerms = new Map();
 const activePrompts = new Map();
 let permSeq = 1;
+let clientSupportsElicitation = false;
 
 const writeMsg = (obj) => {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -107,6 +131,24 @@ const askPermission = (sessionId, toolCall) => {
           { optionId: 'allow_always', name: 'Always Allow', kind: 'allow_always' },
           { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
         ],
+      },
+    });
+  });
+};
+const askElicitation = (sessionId, toolCallId, requestedSchema, message = 'The agent has questions.') => {
+  const id = `elicit-${permSeq++}`;
+  return new Promise((resolve) => {
+    pendingPerms.set(id, resolve);
+    writeMsg({
+      jsonrpc: '2.0',
+      id,
+      method: 'elicitation/create',
+      params: {
+        sessionId,
+        toolCallId,
+        mode: 'form',
+        message,
+        requestedSchema,
       },
     });
   });
@@ -136,6 +178,7 @@ rl.on('line', async (line) => {
     const resolve = pendingPerms.get(String(msg.id));
     if (resolve) {
       pendingPerms.delete(String(msg.id));
+      recordLog({ event: 'reply', id: msg.id, result: msg.result });
       resolve(msg.result);
     }
     return;
@@ -147,12 +190,14 @@ rl.on('line', async (line) => {
   const p = msg.params || {};
   switch (msg.method) {
     case 'initialize':
+      clientSupportsElicitation = Boolean(p?.clientCapabilities?.elicitation?.form);
       recordLog({
         event: 'initialize',
         hasApiKey: Boolean(process.env.GEMINI_API_KEY),
         gateway: process.env.AGY_LLM_GATEWAY_URL || '',
         proxy: process.env.HTTP_PROXY || '',
         proxyMode: process.env.AGY_PROXY_MODE || '',
+        elicitation: clientSupportsElicitation,
       });
       reply({
         protocolVersion: 1,
@@ -165,6 +210,7 @@ rl.on('line', async (line) => {
       const sess = { sessionId, cwd: p.cwd || process.cwd(), model: 'gemini-4-neon-high', mode: 'default', thoughtLevel: 'high', turns: 0 };
       sessions.set(sessionId, sess);
       recordLog({ event: 'session/new', sessionId, cwd: sess.cwd });
+      if (process.env.FAKE_ACP_START_DELAY_MS) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_ACP_START_DELAY_MS)));
       reply(makeSessionPayload(sess));
       break;
     }
@@ -239,12 +285,30 @@ rl.on('line', async (line) => {
         return replyErr(-32000, 'API error: 429 RESOURCE_EXHAUSTED Quota resets in 120s');
       }
 
+      recordLog({ event: 'session/prompt', sessionId: s.sessionId, text });
+      const chunk = (t) => sendUpdate(s.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t } });
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      // Never reacts to session/cancel.
+      if (text.includes('CANCEL_IGNORED')) {
+        for (;;) { chunk('stuck '); await pause(20); }
+      }
+      // Waits for a command to end and only then notices the cancel.
+      if (text.includes('CANCEL_AFTER_TOOL')) {
+        const tool = spawn('sleep', ['60'], { stdio: 'ignore' });
+        recordLog({ event: 'tool', toolPid: tool.pid });
+        sendUpdate(s.sessionId, { sessionUpdate: 'tool_call', toolCallId: 'sleep-1', name: 'run_command', args: { CommandLine: 'sleep 60' }, status: 'in_progress' });
+        await new Promise((r) => tool.once('exit', r));
+        return reply({ stopReason: 'cancelled' });
+      }
+
       let cancelled = false;
       let cancelResolve = null;
       const cancelPromise = new Promise((r) => { cancelResolve = r; });
       activePrompts.set(s.sessionId, {
         cancel: () => {
           cancelled = true;
+          // The turn ends only once its question has been answered.
+          if (text.includes('HOLD_FOR_REPLY')) { cancelResolve?.('cancelled'); return; }
           for (const [, r] of pendingPerms) r({ outcome: { outcome: 'cancelled' } });
           pendingPerms.clear();
           cancelResolve?.('cancelled');
@@ -269,6 +333,61 @@ rl.on('line', async (line) => {
           args: { Path: imgPath },
           status: 'completed',
           content: [{ type: 'content', content: { type: 'text', text: `Viewed ${imgPath}` } }],
+        });
+      }
+
+      let elicitationEcho = '';
+      if (text.includes('ASK_CHOICE_BOX')) {
+        const callId = `call-${randomUUID().slice(0, 8)}`;
+        sendUpdate(s.sessionId, {
+          sessionUpdate: 'tool_call',
+          toolCallId: callId,
+          name: 'ask_question',
+          args: {
+            questions: [
+              { is_multi_select: false, options: ['KernelSU-Next', 'SukiSU-Ultra'], question: 'Root method?' },
+              { is_multi_select: true, options: ['TCP BBR', 'ZRAM ZSTD'], question: 'Extra features?' },
+            ],
+          },
+          status: 'in_progress',
+          kind: 'other',
+          title: 'Run ask_question',
+        });
+        if (!clientSupportsElicitation) {
+          elicitationEcho = 'NO_ELICITATION_CAP';
+        } else {
+          const elicitRes = await askElicitation(s.sessionId, callId, {
+            type: 'object',
+            properties: {
+              q1: {
+                type: 'string',
+                title: 'Root method?',
+                oneOf: [
+                  { const: '1', title: 'KernelSU-Next' },
+                  { const: '2', title: 'SukiSU-Ultra' },
+                ],
+              },
+              q1_other: { type: 'string', title: 'Other' },
+              q2: {
+                type: 'array',
+                title: 'Extra features?',
+                items: {
+                  anyOf: [
+                    { const: '1', title: 'TCP BBR' },
+                    { const: '2', title: 'ZRAM ZSTD' },
+                  ],
+                },
+              },
+              q2_other: { type: 'string', title: 'Other' },
+            },
+          }, 'The agent has 2 questions.');
+          elicitationEcho = `ELICIT=${JSON.stringify(elicitRes)}`;
+        }
+        sendUpdate(s.sessionId, {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: callId,
+          name: 'ask_question',
+          status: 'completed',
         });
       }
 
@@ -297,11 +416,30 @@ rl.on('line', async (line) => {
         });
       }
 
+      // Keeps talking for a while after the cancel, as output already in flight does.
+      if (text.includes('CANCEL_TAIL')) {
+        sendUpdate(s.sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'pondering' } });
+        while (!cancelled) { chunk('early '); await pause(10); }
+        for (let i = 0; i < 10; i++) { chunk('LATE '); await pause(10); }
+        sendUpdate(s.sessionId, { sessionUpdate: 'tool_call', toolCallId: 'late-1', name: 'LATE_TOOL', args: {}, status: 'in_progress' });
+        activePrompts.delete(s.sessionId);
+        reply({ stopReason: 'cancelled', usage: { inputTokens: 7, outputTokens: 3 } });
+        chunk('LATE after the reply');
+        return;
+      }
+
       if (text.includes('SLOW_CANCEL')) {
         sendUpdate(s.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working slowly...' } });
         await cancelPromise;
         activePrompts.delete(s.sessionId);
         return reply({ stopReason: 'cancelled' });
+      }
+
+      const slowFinishMatch = text.match(/SLOW_FINISH:(\d+)/);
+      if (slowFinishMatch) {
+        const ms = Math.min(10_000, Math.max(50, Number(slowFinishMatch[1]) || 500));
+        sendUpdate(s.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working...' } });
+        await Promise.race([cancelPromise, new Promise((r) => setTimeout(r, ms))]);
       }
 
       if (cancelled) {
@@ -310,7 +448,7 @@ rl.on('line', async (line) => {
       }
 
       sendUpdate(s.sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Planning answer' } });
-      const answer = `ACK pid=${process.pid} turn=${s.turns} cwd=${s.cwd} model=${s.model} mode=${s.mode} thought=${s.thoughtLevel} apiKey=${Boolean(process.env.GEMINI_API_KEY)} proxy=${process.env.HTTP_PROXY || ''} images=${images} :: ${text.slice(0, 60)}`;
+      const answer = `ACK pid=${process.pid} turn=${s.turns} cwd=${s.cwd} model=${s.model} mode=${s.mode} thought=${s.thoughtLevel} apiKey=${Boolean(process.env.GEMINI_API_KEY)} proxy=${process.env.HTTP_PROXY || ''} images=${images}${elicitationEcho ? ` ${elicitationEcho}` : ''} :: ${text.slice(0, 60)}`;
       const mid = Math.floor(answer.length / 2);
       sendUpdate(s.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: answer.slice(0, mid) } });
       await new Promise((r) => setTimeout(r, 15));

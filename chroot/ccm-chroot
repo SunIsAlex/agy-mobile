@@ -343,7 +343,11 @@ cmd_pair() {
   token=$(cat "$STATE/token" 2>/dev/null) || die "no token yet; run: ccm-chroot start"
   token=$(echo "$token" | "$BB" tr -d '[:space:]')
   url="agymobile://pair?host=127.0.0.1&port=$PORT&token=$token"
-  am start -a android.intent.action.VIEW -d "$url" >/dev/null 2>&1 || echo "Pair link: $url"
+  if [ "$1" = "--print" ]; then
+    echo "Pair link: $url"
+  else
+    am start -a android.intent.action.VIEW -d "$url" >/dev/null 2>&1 || echo "Pair link: $url"
+  fi
 }
 
 cmd_root() {
@@ -390,7 +394,7 @@ case "$1" in
   start) cmd_start ;;
   stop) cmd_stop ;;
   status) cmd_status ;;
-  pair) cmd_pair ;;
+  pair) cmd_pair "$2" ;;
   boot) cmd_boot "$2" ;;
   root) cmd_root "$2" ;;
   uninstall) cmd_uninstall ;;

@@ -7,6 +7,7 @@ import {
   resolveCatalogModelQuery,
   resolveDynamicModelEffort,
 } from '../model-catalog.mjs';
+import { resolveAcpModelSelection } from '../v2/acp-client.mjs';
 
 const REAL_AGY_MODELS_OUTPUT = [
   '\x1b[2KFetching available models...\r',
@@ -132,4 +133,54 @@ test('resolveDynamicModelEffort clamps unsupported efforts cleanly per model', (
     { modelId: 'beta-2-high', name: 'beta-2-high' },
   ]);
   assert.deepEqual(acpCatalog.models.map((m) => m.id), ['alpha-1', 'beta-2']);
+});
+
+test('Gemini Helium discovery and gemini-4-helium alias resolution work across CLI and ACP', () => {
+  const heliumOutput = [
+    'gemini-4-neon-high     Gemini Neon (High)',
+    'gemini-4-neon-xhigh    Gemini Neon (XHigh)',
+    'gemini-helium-high     Gemini Helium (High)',
+    'gemini-helium-xhigh    Gemini Helium (XHigh)',
+    'gemini-helium-medium   Gemini Helium (Medium)',
+    'gemini-helium-low      Gemini Helium (Low)',
+  ].join('\n');
+
+  const catalog = parseAgyModelsOutput(heliumOutput);
+  const helium = catalog.models.find((m) => m.id === 'gemini-helium');
+  assert.ok(helium);
+  assert.equal(helium.label, 'Gemini Helium');
+  assert.equal(helium.shortLabel, 'Helium');
+  assert.deepEqual(helium.efforts.map((e) => e.id), ['low', 'medium', 'high', 'xhigh']);
+  assert.equal(helium.defaultEffort, 'high');
+
+  // Both canonical `gemini-helium` and alias `gemini-4-helium` / "gemini 4 helium" resolve cleanly.
+  assert.equal(resolveCatalogModelQuery(catalog, 'helium'), 'gemini-helium');
+  assert.equal(resolveCatalogModelQuery(catalog, 'gemini-helium'), 'gemini-helium');
+  assert.equal(resolveCatalogModelQuery(catalog, 'gemini-4-helium'), 'gemini-helium');
+  assert.equal(resolveCatalogModelQuery(catalog, 'gemini 4 helium'), 'gemini-helium');
+  assert.equal(resolveCatalogModelQuery(catalog, 'gemini-4-helium-xhigh'), 'gemini-helium-xhigh');
+
+  assert.deepEqual(
+    resolveDynamicModelEffort(catalog, 'gemini-4-helium', 'xhigh', 'sub'),
+    { model: 'gemini-helium', effort: 'xhigh' },
+  );
+  assert.deepEqual(
+    resolveDynamicModelEffort(catalog, 'gemini-4-helium-low', null, 'sub'),
+    { model: 'gemini-helium', effort: 'low' },
+  );
+
+  const acpAvail = [
+    { modelId: 'gemini-helium-low', name: 'Gemini Helium (Low)' },
+    { modelId: 'gemini-helium-medium', name: 'Gemini Helium (Medium)' },
+    { modelId: 'gemini-helium-high', name: 'Gemini Helium (High)' },
+    { modelId: 'gemini-helium-xhigh', name: 'Gemini Helium (XHigh)' },
+  ];
+  assert.deepEqual(
+    resolveAcpModelSelection(acpAvail, 'gemini-4-helium', 'xhigh', 'sub'),
+    { modelId: 'gemini-helium-xhigh', thoughtLevel: 'xhigh' },
+  );
+  assert.deepEqual(
+    resolveAcpModelSelection(acpAvail, 'gemini-helium', 'medium', 'sub'),
+    { modelId: 'gemini-helium-medium', thoughtLevel: 'medium' },
+  );
 });

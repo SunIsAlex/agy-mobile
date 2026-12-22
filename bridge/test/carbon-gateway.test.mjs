@@ -1,23 +1,27 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { startCarbonGateway, CARBON_MODELS, HYDROGEN_MODELS, NEON_MODELS, GATEWAY_MODELS } from '../carbon-gateway.mjs';
+import { startCarbonGateway, CARBON_MODELS, HYDROGEN_MODELS, NEON_MODELS, HELIUM_MODELS, GATEWAY_MODELS } from '../carbon-gateway.mjs';
 
-test('carbon gateway advertises Hydrogen, Neon and Carbon to AGY and needs a key to generate', async () => {
+test('carbon gateway advertises Hydrogen, Neon, Helium and Carbon to AGY and needs a key to generate', async () => {
   const gateway = await startCarbonGateway({ getApiKey: () => null });
   try {
     const models = await (await fetch(`${gateway.url}/v1beta/models?pageSize=1000`)).json();
     assert.deepEqual(models.models.map((m) => m.name), GATEWAY_MODELS.map((id) => `models/${id}`));
-    for (const id of [...CARBON_MODELS, ...HYDROGEN_MODELS, ...NEON_MODELS]) {
+    for (const id of [...CARBON_MODELS, ...HYDROGEN_MODELS, ...NEON_MODELS, ...HELIUM_MODELS]) {
       assert.ok(models.models.some((m) => m.name === `models/${id}`), `missing ${id}`);
     }
     const carbonEntry = models.models.find((m) => m.name === 'models/gemini-4-carbon');
     const hydrogenEntry = models.models.find((m) => m.name === 'models/gemini-4-hydrogen');
     const neonEntry = models.models.find((m) => m.name === 'models/gemini-4-neon');
+    const heliumEntry = models.models.find((m) => m.name === 'models/gemini-helium');
+    const heliumXhighEntry = models.models.find((m) => m.name === 'models/gemini-helium-xhigh');
     const hydrogenLowEntry = models.models.find((m) => m.name === 'models/gemini-4-hydrogen-low');
     assert.equal(carbonEntry.displayName, 'Gemini 4 Carbon');
     assert.equal(hydrogenEntry.displayName, 'Gemini 4 Hydrogen');
     assert.equal(neonEntry.displayName, 'Gemini 4 Neon');
+    assert.equal(heliumEntry.displayName, 'Gemini Helium');
+    assert.equal(heliumXhighEntry.displayName, 'Gemini Helium (xhigh)');
     assert.equal(hydrogenLowEntry.displayName, 'Gemini 4 Hydrogen (low)');
     assert.ok(hydrogenEntry.supportedGenerationMethods.includes('streamGenerateContent'));
 
@@ -28,6 +32,8 @@ test('carbon gateway advertises Hydrogen, Neon and Carbon to AGY and needs a key
     assert.ok(openai.data.some((m) => m.id === 'gemini-4-carbon'));
     assert.ok(openai.data.some((m) => m.id === 'gemini-4-hydrogen'));
     assert.ok(openai.data.some((m) => m.id === 'gemini-4-neon'));
+    assert.ok(openai.data.some((m) => m.id === 'gemini-helium'));
+    assert.ok(openai.data.some((m) => m.id === 'gemini-helium-xhigh'));
     assert.ok(openai.data.some((m) => m.id === 'gemini-4-hydrogen-high'));
 
     const generation = await fetch(`${gateway.url}/v1beta/models/gemini-4-hydrogen-high:generateContent`, {
@@ -102,6 +108,27 @@ test('carbon gateway rewrites thinkingLevel (stripping thinkingBudget) for Hydro
     assert.equal(received[2].url, '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse&key=AIzaMockKey');
     assert.equal(received[2].body.generationConfig.thinkingConfig.thinkingLevel, 'high');
 
+    // 2c. Helium xhigh variant and gemini-4-helium alias
+    const heliumRes = await fetch(`${gateway.url}/v1beta/models/gemini-helium-xhigh:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
+    });
+    assert.equal(heliumRes.status, 200);
+    assert.deepEqual(await heliumRes.json(), { ok: true });
+    assert.equal(received[3].url, '/v1beta/models/gemini-helium:streamGenerateContent?alt=sse&key=AIzaMockKey');
+    assert.equal(received[3].body.generationConfig.thinkingConfig.thinkingLevel, 'high');
+
+    const heliumAliasRes = await fetch(`${gateway.url}/v1beta/models/gemini-4-helium-medium:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
+    });
+    assert.equal(heliumAliasRes.status, 200);
+    assert.deepEqual(await heliumAliasRes.json(), { ok: true });
+    assert.equal(received[4].url, '/v1beta/models/gemini-helium:streamGenerateContent?alt=sse&key=AIzaMockKey');
+    assert.equal(received[4].body.generationConfig.thinkingConfig.thinkingLevel, 'medium');
+
     // 3. Mid-stream socket drop after headers sent must abort downstream cleanly, not throw ERR_HTTP_HEADERS_SENT
     await assert.rejects(async () => {
       const dropRes = await fetch(`${gateway.url}/v1beta/models/gemini-4-hydrogen-low:streamGenerateContent?drop=1`, {
@@ -167,5 +194,42 @@ test('carbon gateway retries once on upstream header timeout before sending down
   } finally {
     gateway.close();
     upstream.close();
+  }
+});
+
+test('gateway drops the upstream request as soon as agy drops its own, before or during the answer', async () => {
+  for (const answering of [false, true]) {
+    let requests = 0;
+    let started;
+    const reached = new Promise((r) => { started = r; });
+    let gone;
+    const dropped = new Promise((r) => { gone = r; });
+    const upstream = http.createServer((req, res) => {
+      requests++;
+      req.resume();
+      res.on('close', () => gone(performance.now()));
+      if (answering) { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('data: {}\n\n'); }
+      started();
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const gateway = await startCarbonGateway({ getApiKey: () => 'k', upstreamBaseUrl: `http://127.0.0.1:${upstream.address().port}` });
+    try {
+      const client = new AbortController();
+      const answer = fetch(`${gateway.url}/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse`, { method: 'POST', body: '{}', signal: client.signal });
+      answer.catch(() => {});
+      await reached;
+      if (answering) await answer;
+      const from = performance.now();
+      client.abort();
+      const timer = setTimeout(() => gone(Infinity), 2000);
+      assert.ok(await dropped - from < 1000, `still connected (answering: ${answering})`);
+      clearTimeout(timer);
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(requests, 1, 'not retried');
+    } finally {
+      gateway.close();
+      upstream.closeAllConnections();
+      upstream.close();
+    }
   }
 });

@@ -106,5 +106,52 @@ class RichTextTest {
         val renderedCode = inline(codeWithMath)
         assertEquals("In code: \$x\$ should stay as code.", renderedCode.text)
     }
+
+    @Test
+    fun parseBlocksExtractsGfmMarkdownTablesWithAlignmentInlineCodeAndEscapedPipes() {
+        val markdown = """
+            Comparison summary:
+            | Model | Effort | Latency |
+            | :--- | :---: | ---: |
+            | **4 Neon** | `low | high` | 1.2s |
+            | 4 Carbon | a \| b | 0.8s |
+            | Short row | only two |
+
+            After table prose.
+        """.trimIndent()
+
+        val blocks = parseBlocks(markdown)
+        assertEquals(3, blocks.size)
+        assertEquals("Comparison summary:", (blocks[0] as Prose).text)
+        val table = blocks[1] as TableBlock
+        assertEquals(listOf("Model", "Effort", "Latency"), table.headers)
+        assertEquals(listOf(TableAlign.Start, TableAlign.Center, TableAlign.End), table.alignments)
+        assertEquals(3, table.rows.size)
+        assertEquals(listOf("**4 Neon**", "`low | high`", "1.2s"), table.rows[0])
+        assertEquals(listOf("4 Carbon", "a | b", "0.8s"), table.rows[1])
+        assertEquals(listOf("Short row", "only two", ""), table.rows[2])
+        assertEquals("After table prose.", (blocks[2] as Prose).text)
+    }
+
+    @Test
+    fun parseBlocksDoesNotMistakePipeProseForTablesAndSupportsOuterPipelessTables() {
+        val proseOnly = "Check `a || b` or x | y without a separator."
+        val proseBlocks = parseBlocks(proseOnly)
+        assertEquals(1, proseBlocks.size)
+        assertTrue(proseBlocks[0] is Prose)
+
+        val pipeless = """
+            Key | Value
+            --- | ---
+            foo | bar
+            # Next heading
+        """.trimIndent()
+        val blocks = parseBlocks(pipeless)
+        assertEquals(2, blocks.size)
+        val table = blocks[0] as TableBlock
+        assertEquals(listOf("Key", "Value"), table.headers)
+        assertEquals(listOf(listOf("foo", "bar")), table.rows)
+        assertEquals("Next heading", (blocks[1] as Heading).text)
+    }
 }
 

@@ -27,6 +27,18 @@ import {
   resolveCatalogModelQuery,
   resolveDynamicModelEffort,
 } from './model-catalog.mjs';
+import { buildElicitationResult, elicitationParamsToQuestions } from './acp-elicitation.mjs';
+import {
+  EXTRA_HELP_FOOTER,
+  PRINT_MODE_SLASH_RE,
+  formatCliSubcommandReply,
+  parseCliSubcommandSlash,
+} from './slash-commands.mjs';
+import { mapAppModeToAcpMode, resolveAcpModelSelection } from './v2/acp-client.mjs';
+import { CancelController } from './cancel-controller.mjs';
+import { KeeperLink } from './keeper-link.mjs';
+import { alive, findDescendantPids, processClock, procStat, readText, signalKeeperTree, signalToolsSince } from './keeper-process.mjs';
+import { createJsonlSearchCache, searchSessions } from './session-search.mjs';
 
 const isFakeAcpBin = (() => {
   const bin = process.env.CCM_AGY_BIN || '';
@@ -34,7 +46,7 @@ const isFakeAcpBin = (() => {
   if (bin.includes('fake-acp')) return true;
   try { return fs.readFileSync(bin, 'utf8').includes('fake-acp.mjs'); } catch { return false; }
 })();
-if (process.env.CCM_BRIDGE_ENGINE === 'acp' || isFakeAcpBin) {
+if (process.env.CCM_BRIDGE_ENGINE === 'acp' || (isFakeAcpBin && process.env.CCM_BRIDGE_ENGINE !== 'v1')) {
   const { runDaemon } = await import('./agy-daemon.mjs');
   await runDaemon(process.argv.slice(2));
 } else {
@@ -112,7 +124,7 @@ const imagesDir = path.join(stateDir, 'images');
 fs.mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
 const ptyPy = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ptyhost.py'); // not pty.py: that would shadow Python's pty
 const keeperJs = path.join(path.dirname(fileURLToPath(import.meta.url)), 'keeper.mjs');
-// One folder per running agy process; see keeper.mjs and KeeperLink.
+// One folder per running agy process; see keeper.mjs and keeper-link.mjs.
 const keepersDir = path.join(stateDir, 'keepers');
 // Ensure ~/.local/bin and Termux's agy wrapper directories are on PATH even when started from an app broadcast.
 {
@@ -185,145 +197,59 @@ function tokenMatches(candidate) {
 }
 
 // ---------- keepers ----------
+// The bridge's end of a keeper is KeeperLink, in keeper-link.mjs.
 
 /**
- * The bridge's end of a keeper (keeper.mjs), which runs one Claude process detached from the
- * bridge. Messages go to the keeper's pipe; Claude's output is read from the keeper's `out`
- * file, and the position after the last line handled is saved in `read`, so a restarted
- * bridge carries on from there without losing or repeating a line.
+ * Inspects the initial JSON-RPC lines of an ACP keeper's `out` file so a restarted bridge
+ * can reattach without re-sending `initialize` / `session/resume` or colliding JSON-RPC IDs.
  */
-class KeeperLink {
-  constructor(dir, { onLine, onExit, onTick }) {
-    this.dir = dir;
-    this.onLine = onLine;
-    this.onExit = onExit;
-    this.onTick = onTick;
-    this.offset = Number(readText(path.join(dir, 'read'))) || 0;
-    this.partial = Buffer.alloc(0);
-    this.closed = false;
-    this.killRequested = false;
-    this.killSentAt = 0;
-    this.since = Date.now();
-    this.input = null;
-    this.queued = []; // lines written before the keeper opened its pipe
-    try { this.watcher = fs.watch(dir, () => this.poll()); } catch {}
-    this.timer = setInterval(() => this.poll(true), 1000);
-    this.poll();
-  }
-
-  get info() {
-    try { return JSON.parse(fs.readFileSync(path.join(this.dir, 'keeper.json'), 'utf8')); } catch { return null; }
-  }
-
-  write(line) {
-    if (this.openInput()) this.input.write(line + '\n');
-    else this.queued.push(line + '\n');
-  }
-
-  /**
-   * Opens the keeper's pipe without blocking (a blocking open waits forever if the keeper never
-   * reads it, and a stuck thread keeps Node from exiting). Fails until the keeper is reading.
-   */
-  openInput() {
-    if (this.input) return true;
-    if (this.closed) return false;
-    let fd;
-    try { fd = fs.openSync(path.join(this.dir, 'in'), fs.constants.O_WRONLY | fs.constants.O_NONBLOCK); } catch { return false; }
-    this.input = new net.Socket({ fd, readable: false, writable: true });
-    this.input.on('error', () => {});
-    for (const line of this.queued.splice(0)) this.input.write(line);
-    return true;
-  }
-
-  kill(signal = 'SIGTERM') {
-    const info = this.info;
-    const pid = info?.pid;
-    if (!pid) { this.killRequested = true; return; } // not started yet; poll() kills it
-    if (!this.killSentAt) this.killSentAt = Date.now();
-    try { this.input?.end(); } catch {}
-    signalKeeperTree(info, signal);
-  }
-
-  /** Stops reading (the bridge is shutting down); the keeper and Claude keep running. */
-  close() {
-    this.closed = true;
-    clearInterval(this.timer);
-    this.watcher?.close();
-    this.input?.end();
-  }
-
-  poll(tick = false) {
-    if (this.closed || this.polling) return;
-    this.polling = true;
+function readKeeperAcpBootstrap(keeperDir) {
+  const result = {
+    initialized: false,
+    sessionId: null,
+    availableModels: [],
+    currentModeId: null,
+    currentModelId: null,
+    maxRpcId: 0,
+  };
+  const outFile = path.join(keeperDir, 'out');
+  if (!fs.existsSync(outFile)) return result;
+  try {
+    const stat = fs.statSync(outFile);
+    if (stat.size <= 0) return result;
+    const headLen = Math.min(stat.size, 65536);
+    const buf = Buffer.alloc(headLen);
+    const fd = fs.openSync(outFile, 'r');
     try {
-      // Checked before reading: once exit.json exists, `out` is complete.
-      const exited = fs.existsSync(path.join(this.dir, 'exit.json'));
-      if (this.queued.length) this.openInput();
-      this.read();
-      if (this.closed) return;
-      if (tick) this.onTick?.();
-      const info = this.info;
-      const pid = info?.pid;
-      if (pid && this.killRequested) { this.killRequested = false; this.kill('SIGTERM'); }
-      if (exited) {
-        let code = null, signal = null;
-        try { ({ code, signal } = JSON.parse(fs.readFileSync(path.join(this.dir, 'exit.json'), 'utf8'))); } catch {}
-        this.finish(code, signal);
-      } else if (tick && this.killSentAt > 0 && Date.now() - this.killSentAt >= 3500) {
-        signalKeeperTree(info, 'SIGKILL');
-        if (!pid || !alive(pid)) {
-          this.read();
-          this.finish(null, 'SIGKILL');
-        }
-      } else if (tick && pid && !alive(pid) && !fs.existsSync(path.join(this.dir, 'exit.json'))) {
-        this.read();
-        this.finish(null, 'SIGKILL'); // the keeper itself was killed
-      } else if (tick && (!fs.existsSync(this.dir) || (!pid && Date.now() - this.since > 15_000))) {
-        // The folder was removed under us, or the keeper never started: nothing will ever answer.
-        this.finish(null, 'SIGKILL');
-      }
-    } finally {
-      this.polling = false;
-    }
-  }
-
-  read() {
-    let fd;
-    try { fd = fs.openSync(path.join(this.dir, 'out'), 'r'); } catch { return; }
-    try {
-      const buf = Buffer.alloc(1 << 20);
-      let n;
-      while (!this.closed && (n = fs.readSync(fd, buf, 0, buf.length, this.offset + this.partial.length)) > 0) {
-        this.partial = Buffer.concat([this.partial, buf.subarray(0, n)]);
-        let nl;
-        while (!this.closed && (nl = this.partial.indexOf(10)) >= 0) {
-          const line = this.partial.subarray(0, nl).toString('utf8');
-          this.partial = this.partial.subarray(nl + 1);
-          this.offset += nl + 1;
-          this.onLine(line);
-        }
-        // The folder can vanish under us (see poll()); the next tick notices and ends the link.
-        try { fs.writeFileSync(path.join(this.dir, 'read'), String(this.offset)); } catch {}
-      }
+      fs.readSync(fd, buf, 0, headLen, 0);
     } finally {
       fs.closeSync(fd);
     }
-  }
-
-  finish(code, signal) {
-    const err = readText(path.join(this.dir, 'err')).slice(-4000);
-    this.close();
-    fs.rmSync(this.dir, { recursive: true, force: true });
-    this.onExit(code, signal, err);
-  }
-}
-
-function readText(file) {
-  try { return fs.readFileSync(file, 'utf8'); } catch { return ''; }
-}
-
-function alive(pid) {
-  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+    for (const raw of buf.toString('utf8').split('\n')) {
+      const line = raw.trim();
+      if (!line || !line.startsWith('{')) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (typeof msg.id === 'number' && msg.id > result.maxRpcId) result.maxRpcId = msg.id;
+      if (msg.result && typeof msg.result === 'object') {
+        if (msg.result.protocolVersion !== undefined) result.initialized = true;
+        if (typeof msg.result.sessionId === 'string' && msg.result.sessionId) {
+          result.initialized = true;
+          result.sessionId = msg.result.sessionId;
+        }
+        if (Array.isArray(msg.result.models?.availableModels) && msg.result.models.availableModels.length) {
+          result.availableModels = msg.result.models.availableModels;
+        }
+        if (typeof msg.result.modes?.currentModeId === 'string') {
+          result.currentModeId = msg.result.modes.currentModeId;
+        }
+        if (typeof msg.result.models?.currentModelId === 'string') {
+          result.currentModelId = msg.result.models.currentModelId;
+        }
+      }
+    }
+  } catch {}
+  return result;
 }
 
 // ---------- sessions ----------
@@ -837,10 +763,85 @@ function collectSwarmWorkerIds() {
   return ids;
 }
 
+/** Returns true when new agy sessions should launch via `agy acp` (enables interactive choice boxes via elicitation/create). */
+function shouldUseAcpProtocol() {
+  if (process.env.CCM_LEGACY_PROTO === '1') return false;
+  if (process.env.CCM_AGY_PROTOCOL === 'acp') return true;
+  if (process.env.CCM_AGY_PROTOCOL === 'print') return false;
+  if (process.env.FAKE_AGY_STREAM === '1') return false;
+  return true;
+}
+
+// What a turn puts out, and what it asks of the user, by ACP name.
+const ACP_OUTPUT = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update']);
+const ACP_ACTIONS = { 'session/request_permission': 'permission', 'elicitation/create': 'elicitation' };
+const CANCELLED_REPLY = { permission: { outcome: { outcome: 'cancelled' } }, elicitation: { action: 'cancel' } };
+
+function normalizeAcpUsage(u) {
+  if (!u) return null;
+  return {
+    input_tokens: Number(u.inputTokens ?? u.input_tokens) || 0,
+    output_tokens: Number(u.outputTokens ?? u.output_tokens) || 0,
+    cache_read_input_tokens: Number(u.cachedReadTokens ?? u.cache_read_input_tokens) || 0,
+    cache_creation_input_tokens: Number(u.cachedWriteTokens ?? u.cache_creation_input_tokens) || 0,
+    thinking_tokens: Number(u.thoughtTokens ?? u.thinking_tokens) || 0,
+  };
+}
+
+function parseAcpToolInput(raw) {
+  if (!raw || typeof raw !== 'object') return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+        try { out[k] = JSON.parse(trimmed); continue; } catch {}
+      }
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+function extractAcpToolOutputText(update) {
+  if (Array.isArray(update?.content)) {
+    const parts = [];
+    for (const block of update.content) {
+      if (typeof block === 'string') parts.push(block);
+      else if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text);
+      else if (block?.type === 'content' && block.content?.type === 'text' && typeof block.content.text === 'string') {
+        parts.push(block.content.text);
+      }
+    }
+    if (parts.length) return parts.join('\n');
+  }
+  if (typeof update?.rawOutput === 'string') return update.rawOutput;
+  if (update?.rawOutput && typeof update.rawOutput === 'object') {
+    if (typeof update.rawOutput.output === 'string') return update.rawOutput.output;
+    if (typeof update.rawOutput.text === 'string') return update.rawOutput.text;
+    if (typeof update.rawOutput.error === 'string') return update.rawOutput.error;
+    try { return JSON.stringify(update.rawOutput); } catch {}
+  }
+  return '';
+}
+
+function extractAcpToolImages(update) {
+  const imgs = [];
+  if (!Array.isArray(update?.content)) return imgs;
+  for (const block of update.content) {
+    const inner = block?.type === 'content' ? block.content : block;
+    if (inner?.type === 'image' && typeof inner.data === 'string' && inner.data) {
+      imgs.push({ type: 'image', source: { type: 'base64', media_type: inner.mimeType || 'image/png', data: inner.data } });
+    }
+  }
+  return imgs;
+}
+
 /** @type {Map<string, Session>} */
 const sessions = new Map();
 /** @type {Set<Client>} */
 const clients = new Set();
+const sessionSearchCache = createJsonlSearchCache();
 
 class Session {
   constructor({ id, cwd, title, model, effort, mode, createdAt, status, autoContinue, resumeAt, cliSessionId, swarmMode, steps, skill = null }) {
@@ -882,7 +883,13 @@ class Session {
     this.skill = typeof skill === 'string' && skill.trim() ? skill.trim() : null;
     this.idleTimer = null;
     this.idleExit = false; // agy's process is being stopped for being idle
-    this.interrupted = false; // agy's process is being stopped due to user interrupt
+    this.processInterrupted = false; // agy's process is being stopped due to user interrupt (print mode)
+    this.printInterruptAt = 0;
+    this.cancel = new CancelController({
+      onNudge: () => this.nudgeCancel(),
+      onForce: (reason) => this.forceStopTurn(reason),
+      onQuiet: () => this.settleCancel(),
+    });
     this.afterExit = []; // messages for agy sent meanwhile, for the process that resumes it
     this.stepText = new Map(); // step_index -> accumulated streamed text
     this.emittedTools = new Set(); // step_index where tool_use was emitted
@@ -919,6 +926,22 @@ class Session {
     this.seqEvents = [];
     this.seenClientMsgs = new Set();
     this.steps = Array.isArray(steps) ? steps : [];
+    // ACP-over-keeper state (active when launched with `agy acp`).
+    this.acpMode = false;
+    this.acpNextRpcId = 1;
+    this.acpPendingRpc = new Map();
+    this.acpPendingActions = new Map();
+    this.acpSessionId = null;
+    this.acpInitPromise = null;
+    this.acpAvailableModels = [];
+    this.acpAppliedMode = null;
+    this.acpAppliedModelId = null;
+    this.acpAppliedEffort = null;
+    this.acpTurn = null;
+    this.acpPromptQueue = []; // prompts for once the process is replaced or a cancel has ended
+    this.acpPromptsSent = new Set(); // cancel tokens of the prompts agy hasn't replied to
+    this.acpTurnReattached = false; // the reply due is to a prompt sent before the bridge restarted
+    this.turnClock = 0; // processClock() at the start of the turn
   }
 
   /** Returns full swarm state (`{ summary, messages, signature }`) if this session has a native swarm dir. */
@@ -953,13 +976,14 @@ class Session {
       lastActivity: this.lastActivity, pending: this.pending.size, costUsd: this.costUsd,
       inputTokens: this.inputTokens, outputTokens: this.outputTokens, thinkingTokens: this.thinkingTokens,
       cacheReadTokens: this.cacheReadTokens, requests: this.requests,
-      running: this.link !== null, autoContinue: this.autoContinue, resumeAt: this.resumeAt,
+      running: Boolean(this.link && !this.link.closed), autoContinue: this.autoContinue, resumeAt: this.resumeAt,
       background: this.background.map((t) => t.description),
       ports: this.ports ?? [],
       swarmMode: this.swarmMode,
       ...(swarm ? { swarm } : {}),
       steps: this.steps,
       skill: this.skill,
+      stopping: this.interrupted && !this.acpPromptQueue.length,
     };
   }
 
@@ -995,6 +1019,7 @@ class Session {
       started: this.started,
       cliSize: this.cliSize,
       pendingRequests: [...this.pending.values()],
+      ...(this.acpPendingActions.size ? { acpPendingActions: [...this.acpPendingActions.entries()] } : {}),
       backgroundTasks: this.background,
     };
     fs.writeFileSync(path.join(sessionsDir, `${this.id}.json`), JSON.stringify(meta));
@@ -1024,6 +1049,7 @@ class Session {
   }
 
   setStatus(status, activity) {
+    if (this.archived) return;
     this.status = status;
     if (activity !== undefined) this.lastActivity = activity;
     this.updatedAt = Date.now();
@@ -1051,6 +1077,9 @@ class Session {
     }, IDLE_EXIT_MS);
     this.idleTimer.unref();
   }
+
+  /** The user has asked for the turn to end and it hasn't yet: nothing may retry or resume it. */
+  get interrupted() { return this.processInterrupted || this.cancel.cancelling; }
 
   get keeperDir() { return path.join(keepersDir, this.id); }
 
@@ -1153,7 +1182,8 @@ class Session {
   }
 
   ensureProcess() {
-    if (this.link) return;
+    if (this.link && !this.link.closed) return;
+    if (this.link?.closed) this.link = null;
     this.carbonNoticeShown = false;
     this.hydrogenNoticeShown = false;
     const route = this.resolveSessionRouting();
@@ -1192,28 +1222,37 @@ class Session {
       });
     }
 
-    const args = ['-p=', '--input-format', 'stream-json', '--output-format', 'stream-json'];
-    if (process.env.CCM_LEGACY_PROTO === '1') {
-      args.push('--permission-mode', this.mode, '--allow-dangerously-skip-permissions');
-      if (this.effort) args.push('--effort', this.effort);
-      if (this.model) args.push('--model', this.model);
-      args.push(...(this.started ? ['--resume', this.id] : ['--session-id', this.id]));
-    } else {
-      if (this.mode === 'plan') {
-        args.push('--mode', 'plan');
-      } else if (this.mode === 'fast' || this.mode === 'acceptEdits') {
-        args.push('--mode', 'accept-edits');
-      } else if (this.mode === 'bypassPermissions') {
-        args.push('--dangerously-skip-permissions');
-      }
-      const { model, effort } = this.resolveAgyModelEffort(route.model, route.effort, route.billing);
-      if (model) args.push('--model', model);
-      if (effort) args.push('--effort', effort);
-      if (this.cliSessionId) args.push('--conversation', this.cliSessionId);
-    }
+    const useAcp = shouldUseAcpProtocol();
+    this.acpMode = useAcp;
+    this.resetAcpState();
+
     // Attachments are saved here; allowing the folder and workspace lets agy access them directly.
     fs.mkdirSync(this.attachmentsDir, { recursive: true, mode: 0o700 });
-    args.push('--add-dir', this.cwd, '--add-dir', this.attachmentsDir);
+
+    const args = useAcp
+      ? ['acp']
+      : ['-p=', '--input-format', 'stream-json', '--output-format', 'stream-json'];
+    if (!useAcp) {
+      if (process.env.CCM_LEGACY_PROTO === '1') {
+        args.push('--permission-mode', this.mode, '--allow-dangerously-skip-permissions');
+        if (this.effort) args.push('--effort', this.effort);
+        if (this.model) args.push('--model', this.model);
+        args.push(...(this.started ? ['--resume', this.id] : ['--session-id', this.id]));
+      } else {
+        if (this.mode === 'plan') {
+          args.push('--mode', 'plan');
+        } else if (this.mode === 'fast' || this.mode === 'acceptEdits') {
+          args.push('--mode', 'accept-edits');
+        } else if (this.mode === 'bypassPermissions') {
+          args.push('--dangerously-skip-permissions');
+        }
+        const { model, effort } = this.resolveAgyModelEffort(route.model, route.effort, route.billing);
+        if (model) args.push('--model', model);
+        if (effort) args.push('--effort', effort);
+        if (this.cliSessionId) args.push('--conversation', this.cliSessionId);
+      }
+      args.push('--add-dir', this.cwd, '--add-dir', this.attachmentsDir);
+    }
 
     // agy runs under a keeper, detached, so it outlives the bridge (see keeper.mjs).
     const dir = this.keeperDir;
@@ -1227,17 +1266,25 @@ class Session {
     const carbonTask = String(route.model ?? '').includes('carbon');
     const useGateway = Boolean(carbonGatewayUrl) && useApi;
     const useAdcAuth = !useApi && carbonTask && !hasGoogleOAuthToken() && adcConfigured();
-    const noProxy = [process.env.NO_PROXY, '127.0.0.1', 'localhost'].filter(Boolean).join(',');
+    const noProxy = [process.env.NO_PROXY, '127.0.0.1', 'localhost', '::1'].filter(Boolean).join(',');
     const env = {
       ...process.env,
       AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
-      AGY_SESSION_ID: this.id,
-      CLAUDE_CODE_SESSION_ID: this.id,
+      ...(useAcp ? {} : { AGY_SESSION_ID: this.id, CLAUDE_CODE_SESSION_ID: this.id }),
       ...(process.env.CCM_AGY_DIR ? { ANTIGRAVITY_APP_DATA_DIR: agyDataDir } : {}),
       ...(useAdcAuth ? { AGY_ADC_AUTH: '1' } : {}),
       ...(useGateway ? { AGY_LLM_GATEWAY_URL: carbonGatewayUrl, NO_PROXY: noProxy, no_proxy: noProxy } : {}),
       ...(useApi && carbonGatewayUrl ? { GOOGLE_GEMINI_BASE_URL: carbonGatewayUrl } : {}),
     };
+    if (useAcp) {
+      for (const k of [
+        'AGY_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'ANTIGRAVITY_CONVERSATION_ID',
+        'ANTIGRAVITY_SOURCE_METADATA', 'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN',
+        'ANTIGRAVITY_AGENT',
+      ]) {
+        delete env[k];
+      }
+    }
     if (!useAdcAuth) delete env.AGY_ADC_AUTH;
     if (!useGateway) delete env.AGY_LLM_GATEWAY_URL;
     if (!(useApi && carbonGatewayUrl)) delete env.GOOGLE_GEMINI_BASE_URL;
@@ -1253,12 +1300,56 @@ class Session {
     }
   }
 
-  attach() {
-    this.link = new KeeperLink(this.keeperDir, {
+  resetAcpState() {
+    for (const [, p] of this.acpPendingRpc) {
+      try { p.reject(new Error('ACP session reset')); } catch {}
+    }
+    this.acpPendingRpc.clear();
+    this.acpPendingActions.clear();
+    this.acpSessionId = null;
+    this.acpInitPromise = null;
+    this.acpAvailableModels = [];
+    this.acpAppliedMode = null;
+    this.acpAppliedModelId = null;
+    this.acpAppliedEffort = null;
+    this.acpTurn = null;
+  }
+
+  attach(reattaching = false) {
+    const info = (() => {
+      try { return JSON.parse(fs.readFileSync(path.join(this.keeperDir, 'keeper.json'), 'utf8')); } catch { return null; }
+    })();
+    const link = new KeeperLink(this.keeperDir, {
       onLine: (line) => this.onLine(line),
-      onExit: (code, signal, stderr) => this.onProcessExit(code, signal, stderr),
+      onExit: (code, signal, stderr) => this.onProcessExit(code, signal, stderr, link),
       onTick: () => this.checkStuckTools(),
+      reattached: reattaching,
     });
+    this.link = link;
+    if (reattaching) {
+      const proto = info?.protocol;
+      this.acpMode = proto === 'acp';
+      if (this.acpMode) {
+        const acpMeta = readKeeperAcpBootstrap(this.keeperDir);
+        this.acpSessionId = acpMeta.sessionId ?? this.cliSessionId ?? null;
+        if (this.acpSessionId && !this.cliSessionId) this.cliSessionId = this.acpSessionId;
+        if (acpMeta.availableModels.length) this.acpAvailableModels = acpMeta.availableModels;
+        if (acpMeta.currentModeId) this.acpAppliedMode = acpMeta.currentModeId;
+        if (acpMeta.currentModelId) this.acpAppliedModelId = acpMeta.currentModelId;
+        if (acpMeta.initialized) {
+          this.acpNextRpcId = Math.max(this.acpNextRpcId, acpMeta.maxRpcId + 1, 1000);
+          if (this.acpSessionId) this.acpInitPromise = Promise.resolve();
+        }
+        if (this.status === 'working' || this.status === 'needs_approval') {
+          this.beginAcpTurn();
+          this.acpTurnReattached = true;
+        }
+      }
+    }
+  }
+
+  beginAcpTurn() {
+    this.acpTurn = { turnId: randomUUID(), textBuf: '', thoughtBuf: '', tools: new Map(), msgSeq: 0, toolSeq: 0 };
   }
 
   /** Closes any in-flight tool_use items so they do not spin indefinitely after an interrupt, stop, or crash. */
@@ -1284,16 +1375,48 @@ class Session {
     }
   }
 
-  onProcessExit(code, signal, stderr) {
+  onProcessExit(code, signal, stderr, exitedLink = null) {
+    if (exitedLink && this.link && this.link !== exitedLink) return;
     this.link = null;
+    const wasAcp = this.acpMode;
     this.stuckToolDetectedAt = null;
     clearTimeout(this.idleTimer);
     try { this.cliSize = fs.statSync(findCliTranscript(this.cliSessionId ?? this.id)).size; } catch {}
+    if (wasAcp) {
+      const exitReason = new Error(`agy acp exited (${code ?? signal}): ${String(stderr || '').trim().slice(-300)}`);
+      for (const [, p] of this.acpPendingRpc) {
+        try { p.reject(exitReason); } catch {}
+      }
+      this.acpPendingRpc.clear();
+      this.acpPendingActions.clear();
+      this.acpInitPromise = null;
+      this.acpSessionId = null;
+      this.acpTurn = null;
+      this.acpTurnReattached = false;
+      this.acpPromptsSent.clear();
+    }
+    const cancelled = this.interrupted;
+    this.cancel.settle();
+    this.processInterrupted = false;
+    if (this.archived) {
+      this.pending.clear();
+      this.background = [];
+      syncTermuxWakeLock();
+      return;
+    }
     if (this.idleExit) {
       // Stopped for being idle: the task itself hasn't changed, unless a message came meanwhile.
       this.idleExit = false;
       const queued = this.afterExit.splice(0);
-      if (queued.length && !this.archived) { this.ensureProcess(); queued.forEach((m) => this.writeCli(m)); }
+      const queuedAcp = this.acpPromptQueue.splice(0);
+      if ((queued.length || queuedAcp.length) && !this.archived) {
+        this.ensureProcess();
+        queued.forEach((m) => this.writeCli(m));
+        for (const q of queuedAcp) this.runAcpPrompt(q.promptText, q.savedAttachments);
+      } else if (cancelled) {
+        this.setStatus('idle', 'Interrupted');
+        return;
+      }
       this.persistMeta();
       broadcast({ ev: 'session', session: this.summary() });
       return;
@@ -1303,8 +1426,7 @@ class Session {
       this.emitLocal({ type: 'bridge', subtype: 'error', message: `Background work stopped with agy's process: ${this.background.map((t) => t.description).join(', ')}` });
       this.background = [];
     }
-    if (this.interrupted) {
-      this.interrupted = false;
+    if (cancelled) {
       this.cancelWakeupRetry();
       this.stepText.clear();
       this.closeRunningTools('Interrupted');
@@ -1312,6 +1434,7 @@ class Session {
       this.endedWithAgentResponse = false;
       this.turnStartedAt = 0;
       this.turnHadStepUsage = false;
+      if (this.sendQueuedPrompts()) return;
       this.setStatus('idle', 'Interrupted');
       return;
     }
@@ -1497,13 +1620,7 @@ class Session {
     } else {
       this.ensureProcess();
     }
-    this.writeCli({
-      event: 'user',
-      message: {
-        role: 'user',
-        content: [{ type: 'text', text: 'Background task finished — review its output above and continue.' }],
-      },
-    });
+    this.dispatchUserPrompt('Background task finished — review its output above and continue.');
     this.setStatus('working', 'Thinking');
   }
 
@@ -1540,10 +1657,7 @@ class Session {
     } else {
       this.ensureProcess();
     }
-    this.writeCli({
-      event: 'user',
-      message: { role: 'user', content: [{ type: 'text', text: retryPrompt }] },
-    });
+    this.dispatchUserPrompt(retryPrompt);
     this.setStatus('working', 'Continuing on Gemini API (4 Hydrogen)…');
     return true;
   }
@@ -1582,7 +1696,7 @@ class Session {
     (async () => {
       try {
         const res = await renewGoogleOAuth({ force: true, reason: 'session_auth_error' });
-        if (this.archived || this.interrupted || this.status === 'stopped') return;
+        if (!this.authRecoveryActive || this.archived || this.interrupted || this.status === 'stopped') return;
         if (!res.ok) {
           this.authRecoveryActive = false;
           const msg = res.needsRelogin
@@ -1607,10 +1721,7 @@ class Session {
           this.idleExit = false;
           this.ensureProcess();
         }
-        this.writeCli({
-          event: 'user',
-          message: { role: 'user', content: [{ type: 'text', text: retryPrompt }] },
-        });
+        this.dispatchUserPrompt(retryPrompt);
         this.authRecoveryActive = false;
         this.setStatus('working', 'Continuing after login renewal');
       } catch (e) {
@@ -1647,9 +1758,8 @@ class Session {
 
   writeCli(obj) {
     if (this.idleExit) { this.afterExit.push(obj); return true; }
-    if (!this.link) return false;
-    this.link.write(JSON.stringify(obj));
-    return true;
+    if (!this.link || this.link.closed) return false;
+    return this.link.write(JSON.stringify(obj));
   }
 
   onLine(line) {
@@ -1657,7 +1767,550 @@ class Session {
     if (!line) return;
     let msg;
     try { msg = JSON.parse(line); } catch { return; }
+    if (this.acpMode || msg.jsonrpc === '2.0') {
+      this.acpMode = true;
+      this.onAcpLine(msg);
+      return;
+    }
     this.onCliMessage(msg);
+  }
+
+  acpWriteRaw(obj) {
+    if (!this.link || this.link.closed) return false;
+    return this.link.write(JSON.stringify(obj));
+  }
+
+  acpRequest(method, params = {}, timeoutMs = 0) {
+    if (!this.link || this.link.closed) return Promise.reject(new Error('ACP keeper is not running'));
+    const id = this.acpNextRpcId++;
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      const done = (fn, val) => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        fn(val);
+      };
+      this.acpPendingRpc.set(String(id), {
+        resolve: (val) => done(resolve, val),
+        reject: (err) => done(reject, err),
+      });
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const pending = this.acpPendingRpc.get(String(id));
+          if (!pending) return;
+          this.acpPendingRpc.delete(String(id));
+          pending.reject(new Error(`ACP request "${method}" timed out after ${Math.round(timeoutMs / 1000)}s`));
+        }, timeoutMs);
+        timer.unref?.();
+      }
+      if (!this.acpWriteRaw({ jsonrpc: '2.0', id, method, params })) {
+        this.acpPendingRpc.delete(String(id));
+        if (timer) { clearTimeout(timer); timer = null; }
+        reject(new Error('Failed to write to ACP keeper stdin'));
+      }
+    });
+  }
+
+  acpNotify(method, params = {}) {
+    return this.acpWriteRaw({ jsonrpc: '2.0', method, params });
+  }
+
+  async ensureAcpSession(route) {
+    if (this.acpSessionId && this.acpInitPromise) {
+      await this.acpInitPromise;
+      await this.applyAcpSessionOptions(route);
+      return this.acpSessionId;
+    }
+    if (this.acpInitPromise) {
+      await this.acpInitPromise;
+      await this.applyAcpSessionOptions(route);
+      return this.acpSessionId;
+    }
+    this.acpInitPromise = (async () => {
+      await this.acpRequest('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          elicitation: { form: {} },
+        },
+        clientInfo: { name: 'agy-mobile-bridge', version: '0.3.0' },
+      }, 30_000);
+
+      const additionalDirectories = [this.cwd, this.attachmentsDir].filter(Boolean);
+      let res = null;
+      if (this.cliSessionId) {
+        try {
+          res = await this.acpRequest('session/resume', {
+            sessionId: this.cliSessionId,
+            cwd: this.cwd,
+            mcpServers: [],
+            additionalDirectories,
+          }, 45_000);
+        } catch {
+          res = null;
+        }
+      }
+      if (!res) {
+        res = await this.acpRequest('session/new', {
+          cwd: this.cwd,
+          mcpServers: [],
+          additionalDirectories,
+        }, 45_000);
+      }
+      this.acpSessionId = res?.sessionId ?? this.cliSessionId;
+      if (this.acpSessionId) this.cliSessionId = this.acpSessionId;
+      if (Array.isArray(res?.models?.availableModels)) {
+        this.acpAvailableModels = res.models.availableModels;
+      }
+      this.acpAppliedMode = res?.modes?.currentModeId ?? null;
+      this.acpAppliedModelId = res?.models?.currentModelId ?? null;
+      this.acpAppliedEffort = null;
+
+      const hasInit = this.events.some((e) => e?.type === 'system' && e?.subtype === 'init' && e?.session_id === this.cliSessionId);
+      if (!hasInit) {
+        this.onCliMessage({
+          type: 'system',
+          subtype: 'init',
+          model: this.effectiveModel ?? this.model ?? this.acpAppliedModelId ?? 'agy',
+          cwd: this.cwd,
+          permissionMode: this.mode,
+          session_id: this.cliSessionId,
+        });
+      }
+    })();
+    try {
+      await this.acpInitPromise;
+    } catch (e) {
+      this.acpInitPromise = null;
+      throw e;
+    }
+    await this.applyAcpSessionOptions(route);
+    return this.acpSessionId;
+  }
+
+  async applyAcpSessionOptions(route) {
+    if (!this.acpSessionId || !this.link || this.link.closed) return;
+    const acpMode = mapAppModeToAcpMode(this.mode);
+    if (acpMode !== this.acpAppliedMode) {
+      try {
+        await this.acpRequest('session/set_mode', { sessionId: this.acpSessionId, modeId: acpMode }, 15_000);
+        this.acpAppliedMode = acpMode;
+      } catch {}
+    }
+
+    const avail = this.acpAvailableModels.length ? this.acpAvailableModels : modelsCatalog.models.flatMap((m) => (
+      m.efforts?.length ? m.efforts.map((e) => ({ modelId: e.variantId || `${m.id}-${e.id}`, name: `${m.label} (${e.label})` })) : [{ modelId: m.id, name: m.label }]
+    ));
+    const { modelId, thoughtLevel } = resolveAcpModelSelection(avail, route.model, route.effort, route.billing);
+    if (modelId && modelId !== this.acpAppliedModelId) {
+      try {
+        await this.acpRequest('session/set_model', { sessionId: this.acpSessionId, modelId }, 15_000);
+        this.acpAppliedModelId = modelId;
+        this.currentModel = modelId;
+      } catch {}
+    }
+    if (thoughtLevel && thoughtLevel !== this.acpAppliedEffort) {
+      try {
+        await this.acpRequest('session/set_config_option', {
+          sessionId: this.acpSessionId,
+          configId: 'thought_level',
+          value: thoughtLevel,
+        }, 15_000);
+        this.acpAppliedEffort = thoughtLevel;
+      } catch {}
+    }
+  }
+
+  flushAcpTurnText(usage = null) {
+    const turn = this.acpTurn;
+    if (!turn) return false;
+    const text = turn.textBuf;
+    const thinking = turn.thoughtBuf;
+    turn.textBuf = '';
+    turn.thoughtBuf = '';
+    const blocks = [];
+    if (thinking && thinking.trim()) blocks.push({ type: 'thinking', thinking: thinking.trim() });
+    if (text && text.trim()) blocks.push({ type: 'text', text });
+    if (!blocks.length && !usage) return false;
+    turn.msgSeq += 1;
+    const msgId = `${this.cliSessionId ?? this.id}-acp-${turn.turnId.slice(0, 8)}-${turn.msgSeq}`;
+    this.onCliMessage({
+      type: 'assistant',
+      uuid: msgId,
+      timestamp: new Date().toISOString(),
+      cwd: this.cwd,
+      billing: this.activeBilling ?? (isGeminiApiActive() ? 'api' : 'sub'),
+      message: {
+        id: msgId,
+        model: this.effectiveModel ?? this.currentModel ?? this.model ?? this.acpAppliedModelId ?? 'agy',
+        role: 'assistant',
+        content: blocks,
+        ...(usage ? { usage } : {}),
+      },
+    });
+    if (text && text.trim()) this.turnHadText = true;
+    return true;
+  }
+
+  closeAcpTools(reason, isError = true) {
+    const turn = this.acpTurn;
+    if (!turn) return;
+    for (const [toolCallId, rec] of turn.tools.entries()) {
+      if (rec.closed) continue;
+      rec.closed = true;
+      this.onCliMessage({
+        type: 'user',
+        uuid: `${turn.turnId}-tool-res-${toolCallId}`,
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: toolCallId, content: reason, is_error: isError }],
+        },
+      });
+    }
+  }
+
+  onAcpLine(msg) {
+    // 1. Response to an outbound JSON-RPC request
+    if (msg.id !== undefined && msg.id !== null && !msg.method) {
+      const entry = this.acpPendingRpc.get(String(msg.id));
+      if (!entry) {
+        if (this.acpTurnReattached && this.cancel.cancelling && (msg.error || msg.result?.stopReason)) {
+          this.recordCancelledUsage(msg.result);
+          this.settleCancel();
+          return;
+        }
+        // Reattached mid-turn after a bridge restart: the original `session/prompt` caller's
+        // Promise was lost across restart, so finalize the turn directly when its response arrives.
+        if (this.acpTurn && (this.status === 'working' || this.status === 'needs_approval')) {
+          if (msg.error) {
+            const err = new Error(msg.error.message || JSON.stringify(msg.error));
+            err.code = msg.error.code;
+            err.data = msg.error.data;
+            this.finishAcpTurnError(err);
+          } else if (msg.result && typeof msg.result === 'object' && 'stopReason' in msg.result) {
+            this.finishAcpTurnSuccess(msg.result);
+          }
+        }
+        return;
+      }
+      this.acpPendingRpc.delete(String(msg.id));
+      if (msg.error) {
+        const err = new Error(msg.error.message || JSON.stringify(msg.error));
+        err.code = msg.error.code;
+        err.data = msg.error.data;
+        entry.reject(err);
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+
+    // 2. Server -> Client request (elicitation/create for ask_question, or session/request_permission)
+    if (msg.id !== undefined && msg.id !== null && msg.method) {
+      const action = ACP_ACTIONS[msg.method];
+      if (action && !this.cancel.admit()) {
+        this.acpWriteRaw({ jsonrpc: '2.0', id: msg.id, result: CANCELLED_REPLY[action] });
+        return;
+      }
+      if (msg.method === 'elicitation/create') {
+        this.flushAcpTurnText();
+        const parsed = elicitationParamsToQuestions(msg.params);
+        if (!parsed.questions.length) {
+          this.acpWriteRaw({ jsonrpc: '2.0', id: msg.id, result: { action: 'decline' } });
+          return;
+        }
+        const requestId = `elicit-${msg.id}-${randomUUID().slice(0, 8)}`;
+        const controlReq = {
+          type: 'control_request',
+          request_id: requestId,
+          request: {
+            subtype: 'can_use_tool',
+            tool_name: 'ask_question',
+            display_name: 'ask_question',
+            input: { questions: parsed.questions },
+          },
+        };
+        this.acpPendingActions.set(requestId, { kind: 'elicitation', rpcId: msg.id, parsed });
+        this.onCliMessage(controlReq);
+        return;
+      }
+
+      if (msg.method === 'session/request_permission') {
+        const tc = msg.params?.toolCall ?? {};
+        const options = Array.isArray(msg.params?.options) ? msg.params.options : [];
+        const name = tc.name || tc.title || 'Tool';
+        const input = parseAcpToolInput(tc.args ?? tc.rawInput ?? {});
+        const pickAllow = (always) => (always
+          ? (options.find((o) => o.kind === 'allow_always') ?? options.find((o) => o.kind === 'allow_once' || /allow/i.test(o.optionId || o.name || '')) ?? options[0])
+          : (options.find((o) => o.kind === 'allow_once') ?? options.find((o) => o.kind === 'allow_always' || /allow/i.test(o.optionId || o.name || '')) ?? options[0]));
+        const pickReject = (always) => (always
+          ? (options.find((o) => o.kind === 'reject_always') ?? options.find((o) => o.kind === 'reject_once' || /deny|reject/i.test(o.optionId || o.name || '')))
+          : (options.find((o) => o.kind === 'reject_once') ?? options.find((o) => o.kind === 'reject_always' || /deny|reject/i.test(o.optionId || o.name || ''))));
+
+        if (this.mode === 'bypassPermissions') {
+          const opt = pickAllow(false);
+          this.acpWriteRaw({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: opt ? { outcome: { outcome: 'selected', optionId: opt.optionId } } : { outcome: { outcome: 'cancelled' } },
+          });
+          return;
+        }
+        if (this.mode === 'dontAsk') {
+          const opt = pickReject(false);
+          this.acpWriteRaw({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: opt ? { outcome: { outcome: 'selected', optionId: opt.optionId } } : { outcome: { outcome: 'cancelled' } },
+          });
+          return;
+        }
+        this.flushAcpTurnText();
+        const requestId = `perm-${msg.id}-${randomUUID().slice(0, 8)}`;
+        const canAlways = options.some((o) => o.kind === 'allow_always');
+        const controlReq = {
+          type: 'control_request',
+          request_id: requestId,
+          request: {
+            subtype: 'can_use_tool',
+            tool_name: name,
+            display_name: tc.title && tc.title !== name ? `${name}: ${tc.title}` : name,
+            input,
+            ...(canAlways ? { permission_suggestions: [{ type: 'addRules' }] } : {}),
+          },
+        };
+        this.acpPendingActions.set(requestId, { kind: 'permission', rpcId: msg.id, options });
+        this.onCliMessage(controlReq);
+        return;
+      }
+
+      this.acpWriteRaw({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not implemented: ${msg.method}` } });
+      return;
+    }
+
+    // 3. Server -> Client notification (session/update)
+    if (msg.method === 'session/update') {
+      const update = msg.params?.update;
+      if (!update) return;
+      const type = update.sessionUpdate;
+      if (ACP_OUTPUT.has(type)) {
+        if (!this.cancel.admit()) return; // what was still on its way when the turn was cancelled
+        if (!this.acpTurn) this.beginAcpTurn();
+      }
+      const turn = this.acpTurn;
+
+      if (type === 'agent_thought_chunk') {
+        const text = update?.content?.text ?? (typeof update?.content === 'string' ? update.content : '');
+        if (text && turn) turn.thoughtBuf += text;
+        if (this.status === 'working' && this.lastActivity !== 'Thinking…') {
+          this.setStatus('working', 'Thinking…');
+        }
+        return;
+      }
+
+      if (type === 'agent_message_chunk') {
+        const text = update?.content?.text ?? (typeof update?.content === 'string' ? update.content : '');
+        if (!text || !turn) return;
+        turn.textBuf += text;
+        this.onCliMessage({ type: 'stream_event', text_delta: text });
+        return;
+      }
+
+      if (type === 'tool_call') {
+        if (!turn) return;
+        this.flushAcpTurnText();
+        const toolCallId = update.toolCallId || `tool-${++turn.toolSeq}`;
+        if (turn.tools.has(toolCallId)) return;
+        const name = update.name || update.title || 'Tool';
+        const input = parseAcpToolInput(update.args ?? update.rawInput ?? {});
+        turn.tools.set(toolCallId, { name, input, closed: false });
+        this.onCliMessage({
+          type: 'assistant',
+          uuid: `${turn.turnId}-tool-use-${toolCallId}`,
+          timestamp: new Date().toISOString(),
+          cwd: this.cwd,
+          message: {
+            id: `${this.cliSessionId ?? this.id}-tool-${toolCallId}`,
+            model: this.effectiveModel ?? this.currentModel ?? this.model ?? this.acpAppliedModelId ?? 'agy',
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: toolCallId, name, input }],
+          },
+        });
+        if (SWARM_TOOLS.has(name)) this.syncSwarmState(true);
+        return;
+      }
+
+      if (type === 'tool_call_update') {
+        if (!turn) return;
+        const toolCallId = update.toolCallId;
+        if (!toolCallId) return;
+        let rec = turn.tools.get(toolCallId);
+        if (!rec) {
+          this.flushAcpTurnText();
+          const name = update.name || update.title || 'Tool';
+          const input = parseAcpToolInput(update.args ?? update.rawInput ?? {});
+          rec = { name, input, closed: false };
+          turn.tools.set(toolCallId, rec);
+          this.onCliMessage({
+            type: 'assistant',
+            uuid: `${turn.turnId}-tool-use-${toolCallId}`,
+            timestamp: new Date().toISOString(),
+            cwd: this.cwd,
+            message: {
+              id: `${this.cliSessionId ?? this.id}-tool-${toolCallId}`,
+              model: this.effectiveModel ?? this.currentModel ?? this.model ?? this.acpAppliedModelId ?? 'agy',
+              role: 'assistant',
+              content: [{ type: 'tool_use', id: toolCallId, name, input }],
+            },
+          });
+        }
+        const status = String(update.status || '');
+        if (!rec.closed && (status === 'completed' || status === 'failed' || status === 'error' || status === 'cancelled')) {
+          rec.closed = true;
+          const isErr = status === 'failed' || status === 'error' || status === 'cancelled' || Boolean(update.isError);
+          const outText = extractAcpToolOutputText(update);
+          const acpImages = extractAcpToolImages(update);
+          let content = extractViewedImage(rec.name, rec.input, isErr, outText);
+          if (acpImages.length) {
+            const textArr = typeof content === 'string' && content ? [{ type: 'text', text: content }] : (Array.isArray(content) ? content : []);
+            content = [...textArr, ...acpImages];
+          }
+          this.onCliMessage({
+            type: 'user',
+            uuid: `${turn.turnId}-tool-res-${toolCallId}`,
+            message: {
+              role: 'user',
+              content: [{ type: 'tool_result', tool_use_id: toolCallId, content, is_error: isErr }],
+            },
+          });
+          if (SWARM_TOOLS.has(rec.name)) this.syncSwarmState(true);
+        }
+        return;
+      }
+
+      if (type === 'current_mode_update' && update.currentModeId) {
+        this.acpAppliedMode = update.currentModeId;
+      }
+    }
+  }
+
+  finishAcpTurnSuccess(res) {
+    this.flushAcpTurnText(normalizeAcpUsage(res?.usage));
+    if (res?.stopReason === 'cancelled') this.closeAcpTools('Interrupted', true);
+    else this.closeAcpTools('Done', false);
+    this.acpTurn = null;
+    this.acpTurnReattached = false;
+    clearOAuthRenewalError(true);
+    this.onCliMessage({
+      type: 'result',
+      subtype: res?.stopReason === 'cancelled' ? 'cancelled' : 'success',
+      is_error: false,
+      result: this.lastAssistantText || '',
+      duration_ms: this.turnStartedAt ? Date.now() - this.turnStartedAt : 0,
+      num_turns: 1,
+      total_cost_usd: this.costUsd,
+    });
+    this.syncSwarmState();
+    refreshAgyLimits(true);
+  }
+
+  finishAcpTurnError(err) {
+    const errText = String(err?.message || err || 'ACP turn failed');
+    this.flushAcpTurnText();
+    this.closeAcpTools(errText, true);
+    this.acpTurn = null;
+    this.acpTurnReattached = false;
+    if (this.archived || this.status === 'stopped') return;
+    if (this.tryHydrogenApiFallback(errText)) return;
+    if (this.tryRecoverAuthFailure(errText, false)) return;
+    if (/rate.?limit|quota|429|resource_exhausted|individual quota reached/i.test(errText) &&
+        !/prepayment credits are depleted|AI Studio/i.test(errText)) {
+      this.limitHit = true;
+      this.markBucketExhausted(this.effectiveModel ?? this.currentModel ?? this.model ?? 'agy', null);
+      if (this.tryHybridSpillover()) {
+        this.limitHit = false;
+        return;
+      }
+    }
+    this.noteUnavailableCarbon(errText);
+    this.onCliMessage({
+      type: 'result',
+      subtype: 'error',
+      is_error: true,
+      result: errText,
+      duration_ms: this.turnStartedAt ? Date.now() - this.turnStartedAt : 0,
+      num_turns: 1,
+      total_cost_usd: this.costUsd,
+    });
+  }
+
+  runAcpPrompt(promptText, savedAttachments = []) {
+    if (this.idleExit || this.cancel.cancelling) {
+      this.acpPromptQueue.push({ promptText, savedAttachments });
+      return;
+    }
+    if (!this.link || this.link.closed) this.ensureProcess();
+    const link = this.link;
+    const route = this.resolveSessionRouting();
+    const promptBlocks = [
+      ...savedAttachments.filter((a) => a.inline).map((a) => ({ type: 'image', data: a.data, mimeType: a.mime })),
+      { type: 'text', text: promptText },
+    ];
+    const turn = this.cancel.begin();
+    this.turnClock = processClock();
+    const ready = this.ensureAcpSession(route).catch((err) => {
+      if (/ACP request "(?:initialize|session\/resume|session\/new)" timed out/.test(String(err?.message || '')) && link && !link.closed) {
+        link.kill();
+      }
+      throw err;
+    });
+
+    (async () => {
+      try {
+        // Cancelled while starting: agy never hears of the prompt, and keeps starting for the next.
+        if ((await this.cancel.guard(ready, turn, 'start')).cancelled || turn.cancelled) return;
+        if (!this.acpTurn) this.beginAcpTurn();
+        this.acpPromptsSent.add(turn);
+        const reply = await this.cancel.guard(this.acpRequest('session/prompt', {
+          sessionId: this.acpSessionId,
+          prompt: promptBlocks,
+        }), turn);
+        if (reply.cancelled) return; // settled without a reply
+        this.acpPromptsSent.delete(turn);
+        if (turn.cancelled) {
+          this.recordCancelledUsage(reply.value);
+          if (!this.acpPromptsSent.size) this.settleCancel();
+        } else {
+          this.finishAcpTurnSuccess(reply.value);
+        }
+      } catch (err) {
+        this.acpPromptsSent.delete(turn);
+        if (!turn.cancelled) this.finishAcpTurnError(err);
+        else if (!this.acpPromptsSent.size) this.settleCancel();
+      }
+    })();
+  }
+
+  /** Sends the messages that waited for a cancel to end or the process to be replaced, if any. */
+  sendQueuedPrompts() {
+    if (this.idleExit || !this.acpPromptQueue.length) return false;
+    for (const q of this.acpPromptQueue.splice(0)) this.runAcpPrompt(q.promptText, q.savedAttachments);
+    this.setStatus('working', 'Thinking');
+    return true;
+  }
+
+  dispatchUserPrompt(promptText, savedAttachments = [], legacyContent = null) {
+    const liveLink = this.link && !this.link.closed;
+    if (process.env.CCM_LEGACY_PROTO === '1') {
+      this.writeCli({ type: 'user', message: { role: 'user', content: legacyContent ?? promptText } });
+    } else if (this.acpMode || (!liveLink && shouldUseAcpProtocol())) {
+      this.runAcpPrompt(promptText, savedAttachments);
+    } else {
+      this.writeCli({
+        event: 'user',
+        message: { role: 'user', content: [{ type: 'text', text: promptText }] },
+      });
+    }
   }
 
   /** Reads the model's internal thinking for a step from agy's transcript.jsonl if available. */
@@ -1686,7 +2339,7 @@ class Session {
    */
   checkStuckTools() {
     this.syncSwarmState();
-    if (this.status !== 'working' || !this.link) {
+    if (this.acpMode || this.pending.size > 0 || this.status !== 'working' || !this.link) {
       this.stuckToolDetectedAt = null;
       return;
     }
@@ -2428,8 +3081,12 @@ class Session {
         const extra = [];
         if (getGeminiApiKey() && !/gemini-4-hydrogen/i.test(reply)) extra.push('gemini-4-hydrogen (Gemini API)');
         if (getGeminiApiKey() && !/gemini-4-neon/i.test(reply)) extra.push('gemini-4-neon (Gemini API)');
+        if (getGeminiApiKey() && !/gemini-(?:4-)?helium/i.test(reply)) extra.push('gemini-helium (Gemini API)');
         if ((adcConfigured() || getGeminiApiKey()) && !/gemini-4-carbon/i.test(reply)) extra.push('gemini-4-carbon');
         if (extra.length) reply = `${reply}\nBridge gateway models: ${extra.join(', ')}`;
+      }
+      if (!isError && /^\/help(\s|$)/i.test(cmd.trim())) {
+        reply = `${reply}${EXTRA_HELP_FOOTER}`;
       }
       if (reply) {
         this.onCliMessage({
@@ -2456,6 +3113,54 @@ class Session {
       });
     });
     try { slashProc.stdin?.end(); } catch {}
+  }
+
+  /**
+   * Executes CLI-subcommand-backed slash commands such as `/mcp ...` -> `agy mcp ...` and
+   * `/plugin ...` -> `agy plugin ...` (which are interactive-only in `agy -p` print mode).
+   */
+  runCliSubcommandSlash(parsed) {
+    const env = {
+      ...process.env,
+      AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+      ...(process.env.CCM_AGY_DIR ? { ANTIGRAVITY_APP_DATA_DIR: agyDataDir } : {}),
+    };
+    applyProxyEnv(env);
+    const proc = execFile(claudeBin, parsed.args, {
+      cwd: this.cwd,
+      timeout: 30_000,
+      env,
+    }, (err, stdout, stderr) => {
+      const isError = Boolean(err);
+      const reply = formatCliSubcommandReply(parsed, stdout, stderr, isError);
+      if (!isError && parsed.mutating) {
+        this.restartProcessForNextTurn();
+      }
+      if (reply) {
+        this.onCliMessage({
+          type: 'assistant',
+          uuid: `slash-${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          cwd: this.cwd,
+          message: {
+            id: `${this.id}-slash-${Date.now()}`,
+            model: this.currentModel ?? this.model ?? 'agy',
+            role: 'assistant',
+            content: [{ type: 'text', text: reply }],
+          },
+        });
+      }
+      this.onCliMessage({
+        type: 'result',
+        subtype: isError ? 'error' : 'success',
+        is_error: isError,
+        result: reply,
+        duration_ms: 0,
+        num_turns: 1,
+        total_cost_usd: 0,
+      });
+    });
+    try { proc.stdin?.end(); } catch {}
   }
 
   setSwarmMode(on) {
@@ -2498,8 +3203,9 @@ class Session {
       if (e.type === 'user' && e.local && typeof e.message?.content === 'string') {
         const msg = e.message.content.trim();
         if (!msg) continue;
-        if (/^\/(?:model|fast(?:mode)?|yolo|effort|swarm)(?:\s+(?:on|off|default|auto|low|medium|high|xhigh|max))?$/i.test(msg)) continue;
+        if (/^\/(?:model|models|fast(?:mode)?|yolo|effort|swarm)(?:\s+(?:on|off|default|auto|low|medium|high|xhigh|max))?$/i.test(msg)) continue;
         if (/^\/skill(?:\s+\S+)?$/i.test(msg)) continue;
+        if (/^\/(?:mcp|plugins?)(?:\s|$)/i.test(msg) || PRINT_MODE_SLASH_RE.test(msg)) continue;
         collected.unshift(msg);
       }
     }
@@ -2648,8 +3354,45 @@ class Session {
       useSwarm = true;
       text = arg;
     }
+    // CLI-subcommand-backed slash commands (/mcp, /plugin, /plugins) that are interactive-only in print mode.
+    if (!saved.length && /^\/(mcp|plugins?)(\s|$)/i.test(trimmed)) {
+      this.emitLocal({ type: 'user', message: { role: 'user', content: text }, local: true });
+      let parsed = null;
+      try {
+        parsed = parseCliSubcommandSlash(trimmed);
+      } catch (e) {
+        const msg = String(e?.message || e || 'Invalid command syntax');
+        this.onCliMessage({
+          type: 'assistant',
+          uuid: `slash-${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          cwd: this.cwd,
+          message: {
+            id: `${this.id}-slash-${Date.now()}`,
+            model: this.currentModel ?? this.model ?? 'agy',
+            role: 'assistant',
+            content: [{ type: 'text', text: msg }],
+          },
+        });
+        this.onCliMessage({
+          type: 'result',
+          subtype: 'error',
+          is_error: true,
+          result: msg,
+          duration_ms: 0,
+          num_turns: 1,
+          total_cost_usd: 0,
+        });
+        return;
+      }
+      if (parsed) {
+        this.setStatus('working', trimmed);
+        this.runCliSubcommandSlash(parsed);
+        return;
+      }
+    }
     // Built-in CLI slash commands cannot be sent over stream-json stdin in agy; run them via one-shot print mode.
-    if (!saved.length && /^\/(usage|quota|credits|agents|skills|permissions|effort|help|config|changelog)(\s|$)/i.test(trimmed)) {
+    if (!saved.length && PRINT_MODE_SLASH_RE.test(trimmed)) {
       this.emitLocal({ type: 'user', message: { role: 'user', content: text }, local: true });
       this.setStatus('working', trimmed);
       this.runSlashCommand(trimmed);
@@ -2709,14 +3452,7 @@ class Session {
     this.turnProducedSideEffects = false;
     this.lastTurnPrompt = promptText;
     this.lastTurnLegacyContent = legacyContent;
-    if (process.env.CCM_LEGACY_PROTO === '1') {
-      this.writeCli({ type: 'user', message: { role: 'user', content: legacyContent } });
-    } else {
-      this.writeCli({
-        event: 'user',
-        message: { role: 'user', content: [{ type: 'text', text: promptText }] },
-      });
-    }
+    this.dispatchUserPrompt(promptText, saved, legacyContent);
     this.setStatus('working', 'Thinking');
   }
 
@@ -2769,6 +3505,41 @@ class Session {
     const req = this.pending.get(requestId);
     if (!req) return false;
     this.pending.delete(requestId);
+    const acpAction = this.acpPendingActions.get(requestId);
+    if (acpAction) {
+      this.acpPendingActions.delete(requestId);
+      if (acpAction.kind === 'elicitation') {
+        const result = buildElicitationResult(acpAction.parsed, decision, answers);
+        this.acpWriteRaw({ jsonrpc: '2.0', id: acpAction.rpcId, result });
+        this.emitLocal({
+          type: 'bridge',
+          subtype: 'permission_answer',
+          request_id: requestId,
+          decision: result.action === 'accept' ? 'allow' : 'deny',
+          always: false,
+        });
+        if (this.pending.size === 0) this.setStatus('working', result.action === 'accept' ? 'Answered' : 'Skipped');
+        return true;
+      }
+      if (acpAction.kind === 'permission') {
+        const options = Array.isArray(acpAction.options) ? acpAction.options : [];
+        const opt = decision === 'allow'
+          ? (always
+            ? (options.find((o) => o.kind === 'allow_always') ?? options.find((o) => o.kind === 'allow_once' || /allow/i.test(o.optionId || o.name || '')) ?? options[0])
+            : (options.find((o) => o.kind === 'allow_once') ?? options.find((o) => o.kind === 'allow_always' || /allow/i.test(o.optionId || o.name || '')) ?? options[0]))
+          : (always
+            ? (options.find((o) => o.kind === 'reject_always') ?? options.find((o) => o.kind === 'reject_once' || /deny|reject/i.test(o.optionId || o.name || '')))
+            : (options.find((o) => o.kind === 'reject_once') ?? options.find((o) => o.kind === 'reject_always' || /deny|reject/i.test(o.optionId || o.name || ''))));
+        this.acpWriteRaw({
+          jsonrpc: '2.0',
+          id: acpAction.rpcId,
+          result: opt ? { outcome: { outcome: 'selected', optionId: opt.optionId } } : { outcome: { outcome: 'cancelled' } },
+        });
+        this.emitLocal({ type: 'bridge', subtype: 'permission_answer', request_id: requestId, decision, always: !!always });
+        if (this.pending.size === 0) this.setStatus('working', decision === 'allow' ? 'Approved' : 'Denied');
+        return true;
+      }
+    }
     const ok = answers && typeof answers === 'object' && Object.values(answers).every((v) => typeof v === 'string');
     const input = ok ? { ...req.request.input, answers } : req.request.input;
     const response = decision === 'allow'
@@ -2794,6 +3565,13 @@ class Session {
     this.mode = mode;
     if (process.env.CCM_LEGACY_PROTO === '1') {
       this.writeCli({ type: 'control_request', request_id: `mode-${randomUUID()}`, request: { subtype: 'set_permission_mode', mode } });
+    } else if (this.acpMode && this.link && this.acpSessionId) {
+      const acpMode = mapAppModeToAcpMode(mode);
+      if (acpMode !== this.acpAppliedMode) {
+        this.acpRequest('session/set_mode', { sessionId: this.acpSessionId, modeId: acpMode })
+          .then(() => { this.acpAppliedMode = acpMode; })
+          .catch(() => {});
+      }
     } else {
       this.restartProcessForNextTurn();
     }
@@ -2830,7 +3608,12 @@ class Session {
       }
     }
     if (process.env.CCM_LEGACY_PROTO !== '1') {
-      this.restartProcessForNextTurn();
+      const desired = this.resolveSessionRouting();
+      if (this.acpMode && this.link && this.acpSessionId && (!this.activeBilling || desired.billing === this.activeBilling)) {
+        this.applyAcpSessionOptions(desired).catch(() => {});
+      } else {
+        this.restartProcessForNextTurn();
+      }
     }
     this.emitLocal({ type: 'bridge', subtype: 'note', message: `Model: ${this.model ?? 'default'}` });
     this.setStatus(this.status);
@@ -2840,6 +3623,9 @@ class Session {
     this.effort = effort;
     if (process.env.CCM_LEGACY_PROTO === '1' && this.link) {
       this.writeCli({ type: 'control_request', request_id: `effort-${randomUUID()}`, request: { subtype: 'apply_flag_settings', settings: { effortLevel: effort } } });
+    } else if (this.acpMode && this.link && this.acpSessionId) {
+      const desired = this.resolveSessionRouting();
+      this.applyAcpSessionOptions(desired).catch(() => {});
     } else {
       this.restartProcessForNextTurn();
     }
@@ -2847,28 +3633,142 @@ class Session {
     this.setStatus(this.status);
   }
 
-  interrupt() {
+  /**
+   * Ends the current turn: at once for the user, and for agy as soon as it lets go, by force if it
+   * doesn't (see CancelController). [force], or asking again, skips the wait.
+   */
+  interrupt({ force = false } = {}) {
     this.cancelWakeupRetry();
     this.authRecoveryActive = false;
     if (process.env.CCM_LEGACY_PROTO === '1') {
-      this.writeCli({ type: 'control_request', request_id: `int-${randomUUID()}`, request: { subtype: 'interrupt' } });
+      if (force && this.link) this.interruptProcess(true);
+      else this.writeCli({ type: 'control_request', request_id: `int-${randomUUID()}`, request: { subtype: 'interrupt' } });
       return;
     }
-    const claudePid = this.link?.info?.claudePid;
-    if (claudePid && alive(claudePid)) {
-      const descendants = findDescendantPids(claudePid);
-      if (descendants.length > 0) {
-        this.emitLocal({ type: 'bridge', subtype: 'note', message: 'Stopping running command' });
-        for (const pid of [...descendants].reverse()) {
-          try { process.kill(pid, 'SIGINT'); process.kill(pid, 'SIGTERM'); } catch {}
-        }
-        return;
-      }
+    if (!this.acpMode) { this.interruptPrintMode(force); return; }
+    if (this.cancel.cancelling) {
+      this.acpPromptQueue.length = 0; // stop means the messages sent since, too
+      this.cancel.request({ force });
+      if (this.cancel.cancelling) this.setStatus(this.status, 'Stopping…');
+      return;
     }
-    if (this.link) {
-      this.interrupted = true;
+    const running = this.acpPromptsSent.size > 0 || this.acpTurnReattached;
+    if (!running && !this.acpTurn && !['working', 'needs_approval'].includes(this.status)) {
+      broadcast({ ev: 'session', session: this.summary() }); // the app is behind: show it the task isn't running
+      return;
+    }
+    const activeTurn = running || Boolean(this.acpTurn);
+    if (activeTurn && !this.idleExit) this.sendCancel();
+    this.closeCancelledTurn();
+    this.cancel.request({ force: force && activeTurn, awaitReply: running });
+    // Nothing had reached agy (it was still starting, or waiting to retry): that's all there is to it.
+    if (!activeTurn) this.settleCancel();
+    if (this.cancel.cancelling) this.setStatus('working', 'Stopping…');
+  }
+
+  /** The cancel itself, then replies to what agy is asking, which it may be waiting on. */
+  sendCancel() {
+    if (this.acpSessionId) this.acpNotify('session/cancel', { sessionId: this.acpSessionId });
+    for (const { kind, rpcId } of this.acpPendingActions.values()) {
+      this.acpWriteRaw({ jsonrpc: '2.0', id: rpcId, result: CANCELLED_REPLY[kind] });
+    }
+    this.acpPendingActions.clear();
+  }
+
+  /** Finishes the turn in the transcript. The fence keeps anything after this out of it. */
+  closeCancelledTurn() {
+    this.acpPromptQueue.length = 0;
+    this.limitHit = false;
+    for (const requestId of [...this.pending.keys()]) {
+      this.pending.delete(requestId);
+      this.emitLocal({ type: 'control_cancel_request', request_id: requestId });
+      broadcast({ ev: 'approval_done', sid: this.id, requestId });
+    }
+    this.flushAcpTurnText();
+    this.closeAcpTools('Interrupted', true);
+    this.emitLocal({
+      type: 'result',
+      subtype: 'cancelled',
+      is_error: false,
+      result: 'Interrupted',
+      duration_ms: this.turnStartedAt ? Date.now() - this.turnStartedAt : 0,
+      num_turns: 1,
+      total_cost_usd: this.costUsd,
+    });
+    this.lastTurnPrompt = null;
+    this.lastTurnLegacyContent = null;
+    this.turnStartedAt = 0;
+    this.turnProducedSideEffects = false;
+  }
+
+  /** agy hasn't reacted: it may have missed the cancel, or be waiting on a command it started. */
+  nudgeCancel() {
+    if (!this.link || this.link.closed) { this.settleCancel(); return; }
+    this.sendCancel();
+    signalToolsSince(this.link.info?.claudePid, this.turnClock, 'SIGTERM');
+  }
+
+  /** Replaces agy's process. The task is ready straight away: a message sent now waits for the new one. */
+  forceStopTurn(reason) {
+    if (this.link && !this.link.closed) {
+      signalToolsSince(this.link.info?.claudePid, this.turnClock, 'SIGKILL');
+      this.idleExit = true;
+      this.restartAfterTurn = false;
+      this.link.hardKill();
+      this.emitLocal({
+        type: 'bridge',
+        subtype: 'note',
+        message: reason === 'timeout' ? 'AGY did not stop in time, so its process was ended. The task continues with your next message.'
+          : 'AGY\'s process was ended. The task continues with your next message.',
+      });
+    }
+    this.settleCancel();
+  }
+
+  recordCancelledUsage(res) {
+    const usage = normalizeAcpUsage(res?.usage);
+    if (!usage) return;
+    if (!this.acpTurn) this.beginAcpTurn();
+    this.flushAcpTurnText(usage);
+  }
+
+  /** agy is done with the cancelled turn, or gone. */
+  settleCancel() {
+    if (!this.cancel.settle()) return;
+    this.acpTurn = null;
+    this.acpTurnReattached = false;
+    this.acpPromptsSent.clear();
+    if (this.archived || this.status === 'stopped') return;
+    if (this.restartAfterTurn && this.link) {
+      this.restartAfterTurn = false;
+      this.idleExit = true;
       this.link.kill();
     }
+    if (!this.sendQueuedPrompts() && !this.acpPromptQueue.length) this.setStatus('idle', 'Interrupted');
+    this.syncSwarmState();
+  }
+
+  /** stream-json mode has no cancel: stop the command agy is running, or else (or if asked again) agy. */
+  interruptPrintMode(force) {
+    if (!this.link) return;
+    const again = Date.now() - this.printInterruptAt < 10_000;
+    this.printInterruptAt = Date.now();
+    const descendants = force || again ? [] : findDescendantPids(this.link.info?.claudePid);
+    if (descendants.length > 0) {
+      this.emitLocal({ type: 'bridge', subtype: 'note', message: 'Stopping running command' });
+      for (const pid of descendants.reverse()) {
+        try { process.kill(pid, 'SIGINT'); process.kill(pid, 'SIGTERM'); } catch {}
+      }
+      return;
+    }
+    this.interruptProcess(force);
+  }
+
+  interruptProcess(force) {
+    this.processInterrupted = true;
+    if (force) this.link.hardKill();
+    else this.link.kill();
+    if (this.link) this.setStatus(this.status, 'Stopping…');
   }
 
   /**
@@ -2898,10 +3798,7 @@ class Session {
     } else {
       this.ensureProcess();
     }
-    this.writeCli({
-      event: 'user',
-      message: { role: 'user', content: [{ type: 'text', text: retryPrompt }] },
-    });
+    this.dispatchUserPrompt(retryPrompt);
     this.setStatus('working', activity);
     return true;
   }
@@ -2994,13 +3891,17 @@ class Session {
     this.cancelWakeupRetry();
     this.authRecoveryActive = false;
     this.afterExit.length = 0;
+    this.acpPromptQueue.length = 0;
     this.idleExit = false;
     this.restartAfterTurn = false;
     this.pending.clear();
     this.status = 'stopped';
+    this.cancel.settle();
     if (this.link) {
-      this.persistMeta();
-      broadcast({ ev: 'session', session: this.summary() });
+      if (!this.archived) {
+        this.persistMeta();
+        broadcast({ ev: 'session', session: this.summary() });
+      }
       this.link.kill();
     } else {
       this.setStatus('stopped');
@@ -3557,6 +4458,7 @@ function quotaBucketForModel(model) {
   if (m.includes('argon')) return 'gemini-argon';
   if (m.includes('carbon')) return 'gemini-carbon';
   if (m.includes('neon')) return 'gemini-neon';
+  if (m.includes('helium')) return 'gemini-helium';
   return 'gemini';
 }
 
@@ -3569,19 +4471,23 @@ function windowForModel(model, windows) {
     matching = windows.filter((w) => w.id.startsWith('3p-') || w.id === 'five_hour' || w.id.startsWith('seven_day'));
   } else if (m.includes('carbon')) {
     matching = windows.filter((w) => w.id.includes('carbon'));
-    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('neon'));
+    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('neon') && !w.id.includes('helium'));
   } else if (m.includes('argon')) {
     matching = windows.filter((w) => w.id.includes('argon'));
-    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('carbon') && !w.id.includes('neon'));
+    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('carbon') && !w.id.includes('neon') && !w.id.includes('helium'));
   } else if (m.includes('neon')) {
     matching = windows.filter((w) => w.id.includes('neon'));
-    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon'));
+    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('helium'));
+    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-'));
+  } else if (m.includes('helium')) {
+    matching = windows.filter((w) => w.id.includes('helium'));
+    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('neon'));
     if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-'));
   } else if (m.startsWith('gemini-')) {
-    matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('neon'));
+    matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('neon') && !w.id.includes('helium'));
     if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-'));
   } else {
-    matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('neon'));
+    matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('neon') && !w.id.includes('helium'));
     if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-'));
     if (!matching.length) matching = windows.filter((w) => !w.id.startsWith('3p-'));
   }
@@ -3606,6 +4512,7 @@ function probeModelForBucket(bucket, sessionModel) {
   if (bucket === 'gemini-argon') return 'gemini-4-argon';
   if (bucket === 'gemini-carbon') return 'gemini-4-carbon';
   if (bucket === 'gemini-neon') return 'gemini-4-neon';
+  if (bucket === 'gemini-helium') return 'gemini-helium';
   return HYBRID_SPILLOVER_MODEL;
 }
 
@@ -3619,6 +4526,7 @@ function effectiveBucketForModel(model, windows) {
   if (id.includes('carbon')) return 'gemini-carbon';
   if (id.includes('argon')) return 'gemini-argon';
   if (id.includes('neon')) return 'gemini-neon';
+  if (id.includes('helium')) return 'gemini-helium';
   if (id.startsWith('gemini-')) return 'gemini';
   return logical;
 }
@@ -4312,6 +5220,7 @@ async function loadSessions() {
         }
         s.status = restoredStatus;
         s.pending = new Map((meta.pendingRequests ?? []).map((r) => [r.request_id, r]));
+        s.acpPendingActions = new Map(Array.isArray(meta.acpPendingActions) ? meta.acpPendingActions : []);
         s.background = meta.backgroundTasks ?? [];
         const desired = restoredStatus === 'idle' && !s.hasActiveBucketCooldown() ? s.resolveSessionRouting() : null;
         if (desired && s.activeBilling && s.activeBilling !== desired.billing) {
@@ -4320,16 +5229,38 @@ async function loadSessions() {
           s.persistMeta();
         } else {
           if (restoredStatus !== meta.status) s.persistMeta();
-          s.attach();
+          s.attach(true);
           s.scheduleIdleExit();
         }
-      } else if (s.status === 'idle' && !s.hasActiveBucketCooldown()) {
-        const desired = s.resolveSessionRouting();
-        if (s.activeBilling && s.activeBilling !== desired.billing) {
-          s.activeBilling = desired.billing;
-          s.effectiveModel = desired.model;
-          s.persistMeta();
+      } else {
+        let metaChanged = false;
+        if (['working', 'needs_approval'].includes(meta.status) || meta.running) {
+          s.lastActivity = 'Waiting for you';
+          const lastEv = s.events.at(-1);
+          if (meta.status === 'working' && lastEv?.type === 'user' && lastEv.local) {
+            const note = slimEvent({
+              type: 'bridge',
+              subtype: 'note',
+              message: 'Previous message did not reach AGY because the session process was not running — send again to continue.',
+            }, s.id);
+            const noteSeq = ++s.lastSeq;
+            s.events.push(note);
+            s.seqEvents.push({ seq: noteSeq, msg: note });
+            if (s.events.length > MAX_EVENTS) s.events.splice(0, s.events.length - MAX_EVENTS);
+            if (s.seqEvents.length > MAX_EVENTS) s.seqEvents.splice(0, s.seqEvents.length - MAX_EVENTS);
+            try { fs.appendFileSync(s.logFile, JSON.stringify(note) + '\n'); } catch {}
+          }
+          metaChanged = true;
         }
+        if (s.status === 'idle' && !s.hasActiveBucketCooldown()) {
+          const desired = s.resolveSessionRouting();
+          if (s.activeBilling && s.activeBilling !== desired.billing) {
+            s.activeBilling = desired.billing;
+            s.effectiveModel = desired.model;
+            metaChanged = true;
+          }
+        }
+        if (metaChanged) s.persistMeta();
       }
     } catch {}
   }
@@ -4368,58 +5299,10 @@ const SIGNALS = ['SIGTERM', 'SIGKILL', 'SIGSTOP', 'SIGCONT'];
 const processLogsDir = path.join(stateDir, 'process-logs');
 const cpuSamples = new Map(); // pid -> { ticks, at }
 
-function procStat(pid) {
-  const s = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-  const close = s.lastIndexOf(')');
-  const f = s.slice(close + 2).split(' ');
-  return { state: f[0], ppid: Number(f[1]), pgid: Number(f[2]), ticks: Number(f[11]) + Number(f[12]), start: Number(f[19]) };
-}
-
 function isAgyRuntimeArgs(args) {
   if (!Array.isArray(args)) return false;
   if (args.includes('--input-format') && args.includes('stream-json')) return true;
   return args.some((a) => /(?:^|\/)(?:agy\.bin|termux-http-proxy|dns-proxy)$/.test(a));
-}
-
-/**
- * Signals a keeper and its non-detached CLI runtime tree (e.g. bash wrapper + agy.bin + proxy)
- * without touching user commands detached into their own process group via setsid/nohup.
- */
-function signalKeeperTree(info, signal = 'SIGTERM') {
-  const keeperPid = info?.pid;
-  const claudePid = info?.claudePid;
-  let selfPgid = 0;
-  try { selfPgid = procStat(process.pid).pgid; } catch {}
-  const signalGroupIfSafe = (pid) => {
-    if (!pid) return;
-    try {
-      const pgid = procStat(pid).pgid;
-      if (pgid > 1 && pgid !== selfPgid) process.kill(-pgid, signal);
-    } catch {}
-  };
-  signalGroupIfSafe(keeperPid);
-  signalGroupIfSafe(claudePid);
-  if (claudePid) {
-    let claudePgid = 0;
-    try { claudePgid = procStat(claudePid).pgid; } catch {}
-    try {
-      for (const entry of fs.readdirSync('/proc')) {
-        if (!/^\d+$/.test(entry)) continue;
-        const p = Number(entry);
-        if (p === process.pid) continue;
-        try {
-          const st = procStat(p);
-          if (st.ppid === claudePid || (claudePgid > 1 && claudePgid !== selfPgid && st.pgid === claudePgid)) {
-            process.kill(p, signal);
-          }
-        } catch {}
-      }
-    } catch {}
-    try { process.kill(claudePid, signal); } catch {}
-  }
-  if (keeperPid) {
-    try { process.kill(keeperPid, signal); } catch {}
-  }
 }
 
 /**
@@ -4443,7 +5326,8 @@ function keeperHasNoActiveTurn(keeperDir, convId) {
         const lastLine = buf.toString('utf8').split('\n').map((l) => l.trim()).filter(Boolean).at(-1);
         if (lastLine) {
           const parsed = JSON.parse(lastLine);
-          if (parsed.event !== 'result' && parsed.type !== 'result') return false;
+          const isAcpTurnDone = parsed.jsonrpc === '2.0' && parsed.result && typeof parsed.result === 'object' && 'stopReason' in parsed.result;
+          if (parsed.event !== 'result' && parsed.type !== 'result' && !isAcpTurnDone) return false;
         }
       }
     }
@@ -4582,40 +5466,6 @@ function signalProcess(pid, signal) {
   const p = ownProcess(pid);
   if (p.role === 'bridge') throw new Error("That's the bridge itself.");
   process.kill(pid, signal);
-}
-
-/** Recursively returns all tool subprocess IDs that descend from rootPid (excluding agy.bin and its proxy). */
-function findDescendantPids(rootPid) {
-  if (!rootPid) return [];
-  const childrenOf = new Map();
-  try {
-    for (const entry of fs.readdirSync('/proc')) {
-      if (!/^\d+$/.test(entry)) continue;
-      const pid = Number(entry);
-      try {
-        const st = procStat(pid);
-        if (!childrenOf.has(st.ppid)) childrenOf.set(st.ppid, []);
-        childrenOf.get(st.ppid).push(pid);
-      } catch {}
-    }
-  } catch {}
-  const isAgyRuntime = (pid) => {
-    try {
-      const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
-      return /(?:^|\/|\0)(?:agy\.bin|termux-http-proxy|dns-proxy)(?:\0|$)/.test(cmd);
-    } catch {
-      return false;
-    }
-  };
-  const res = [];
-  const queue = [...(childrenOf.get(rootPid) ?? [])];
-  while (queue.length) {
-    const p = queue.shift();
-    if (!isAgyRuntime(p)) res.push(p);
-    const ch = childrenOf.get(p);
-    if (ch) queue.push(...ch);
-  }
-  return res;
 }
 
 /** Stops a process and runs its command again in the same folder and environment; returns the new pid. */
@@ -6362,7 +7212,7 @@ class Client {
           version: VERSION,
           engine: 'v2',
           transport: this.transportName,
-          capabilities: ['ws', 'http_images', 'delta_sync', 'client_msg_id', 'hot_model_switch', 'dynamic_models'],
+          capabilities: ['ws', 'http_images', 'delta_sync', 'client_msg_id', 'hot_model_switch', 'dynamic_models', 'force_interrupt'],
           host: os.hostname(),
           platform: process.platform,
           roots: opts.roots,
@@ -6422,6 +7272,25 @@ class Client {
         break;
       }
       case 'sessions': this.send({ ev: 'sessions', ref, sessions: [...sessions.values()].map((x) => x.summary()) }); break;
+      case 'search_sessions': {
+        const query = String(msg.query ?? '').trim();
+        const results = query
+          ? await searchSessions(
+              [...sessions.values()].filter((x) => !x.archived).map((x) => ({
+                summary: x.summary(),
+                loadChunks: () => sessionSearchCache.loadChunks(x.logFile),
+              })),
+              query,
+              {
+                limit: msg.limit,
+                scope: typeof msg.scope === 'string' ? msg.scope : 'all',
+                cwd: typeof msg.cwd === 'string' ? msg.cwd : '',
+              },
+            )
+          : [];
+        this.send({ ev: 'search_results', ref, query, results });
+        break;
+      }
       case 'start': {
         const cwd = path.resolve(String(msg.cwd ?? '').replace(/^~/, os.homedir()));
         if (isChrootHomePath(cwd)) await ensureChrootHomeAccess(cwd);
@@ -6699,7 +7568,7 @@ class Client {
         }
         break;
       }
-      case 'interrupt': s.interrupt(); break;
+      case 'interrupt': s.interrupt({ force: msg.force === true }); break;
       case 'stop': s.stop(); break;
       case 'archive':
         s.archived = true;
@@ -7052,6 +7921,7 @@ httpServer.on('upgrade', (req, socket, head) => {
 });
 
 const server = net.createServer((socket) => {
+  socket.setNoDelay(true); // small messages must not wait for the last one's ACK
   let head = Buffer.alloc(0);
   let routed = false;
   const timeout = setTimeout(() => {

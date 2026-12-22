@@ -97,7 +97,7 @@ export class ClientSession {
           engine: ENGINE,
           protocol: 'acp',
           transport: this.conn.transportName,
-          capabilities: ['ws', 'http_images', 'delta_sync', 'client_msg_id', 'hot_model_switch', 'dynamic_models'],
+          capabilities: ['ws', 'http_images', 'delta_sync', 'client_msg_id', 'hot_model_switch', 'dynamic_models', 'force_interrupt'],
           host: os.hostname(),
           platform: process.platform,
           roots: opts.roots,
@@ -167,6 +167,16 @@ export class ClientSession {
       case 'sessions':
         this.send({ ev: 'sessions', ref, sessions: sessions.summaries() });
         break;
+      case 'search_sessions': {
+        const query = String(msg.query ?? '').trim();
+        const results = await sessions.searchSessions(query, {
+          limit: msg.limit,
+          scope: typeof msg.scope === 'string' ? msg.scope : 'all',
+          cwd: typeof msg.cwd === 'string' ? msg.cwd : '',
+        });
+        this.send({ ev: 'search_results', ref, query, results });
+        break;
+      }
       case 'start': {
         const created = await sessions.startSession({
           cwd: msg.cwd,
@@ -282,7 +292,7 @@ export class ClientSession {
         break;
       }
       case 'interrupt':
-        await sessions.interrupt(s);
+        await sessions.interrupt(s, { force: msg.force === true });
         break;
       case 'stop':
         await sessions.stop(s);
@@ -779,6 +789,7 @@ export function createTransportServer(ctx) {
 
   // Single-port TCP multiplexer: peeks at the first bytes to route HTTP/WebSocket vs raw NDJSON.
   const netServer = net.createServer((socket) => {
+    socket.setNoDelay(true); // small messages must not wait for the last one's ACK
     let head = Buffer.alloc(0);
     let routed = false;
     const timeout = setTimeout(() => {

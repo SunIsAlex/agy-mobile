@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -27,15 +28,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -47,13 +55,19 @@ import com.hrm.latex.renderer.model.LatexConfig
 import com.hrm.latex.renderer.model.LatexTheme
 import kotlinx.coroutines.delay
 
+internal enum class TableAlign { Start, Center, End }
 internal sealed interface Block
 internal data class Prose(val text: String) : Block
 internal data class Fence(val code: String) : Block
 internal data class Heading(val text: String) : Block
 internal data class LatexBlock(val formula: String) : Block
+internal data class TableBlock(
+    val headers: List<String>,
+    val alignments: List<TableAlign>,
+    val rows: List<List<String>>,
+) : Block
 
-/** Just enough Markdown for Claude's replies: fenced code, math formulas, headings, `code`, **bold**, *italic*, and [links](url). */
+/** Just enough Markdown for replies: fenced code, math formulas, tables, headings, `code`, **bold**, *italic*, and [links](url). */
 @Composable
 fun RichText(text: String, modifier: Modifier = Modifier, color: Color = Color_Body) {
     val blocks = remember(text) { parseBlocks(text) }
@@ -70,14 +84,22 @@ fun RichText(text: String, modifier: Modifier = Modifier, color: Color = Color_B
             theme = if (isDark) LatexTheme.dark(C.Text, Color.Transparent) else LatexTheme.light(C.Text, Color.Transparent),
         )
     }
+    val tableLatexConfig = remember(isDark, color) {
+        LatexConfig(
+            fontSize = 13.5.sp,
+            theme = if (isDark) LatexTheme.dark(color, Color.Transparent) else LatexTheme.light(color, Color.Transparent),
+        )
+    }
     val measurer = rememberLatexMeasurer(latexConfig)
     val headingMeasurer = rememberLatexMeasurer(headingLatexConfig)
+    val tableMeasurer = rememberLatexMeasurer(tableLatexConfig)
 
     SelectionContainer(modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             for (block in blocks) when (block) {
                 is Fence -> CodeBlock(block.code)
                 is LatexBlock -> LatexMathBlock(block.formula)
+                is TableBlock -> MarkdownTable(block, color, tableMeasurer, tableLatexConfig)
                 is Heading -> {
                     val (annotated, inlineMap) = remember(block.text, headingLatexConfig) {
                         val map = mutableMapOf<String, InlineTextContent>()
@@ -105,6 +127,172 @@ fun RichText(text: String, modifier: Modifier = Modifier, color: Color = Color_B
                         fontSize = 15.sp,
                         lineHeight = 22.sp,
                     )
+                }
+            }
+        }
+    }
+}
+
+private class TableMetrics(
+    var colWidths: IntArray = IntArray(0),
+    var rowHeights: IntArray = IntArray(0),
+)
+
+@Composable
+private fun MarkdownTable(
+    table: TableBlock,
+    bodyColor: Color,
+    measurer: LatexMeasurerState,
+    latexConfig: LatexConfig,
+) {
+    val colCount = table.headers.size
+    if (colCount == 0) return
+    val allRows = remember(table) { listOf(table.headers) + table.rows }
+    val rowCount = allRows.size
+
+    val headerBg = C.Surface
+    val altRowBg = C.Surface.copy(alpha = if (C.palette.dark) 0.35f else 0.45f)
+    val gridColor = C.Border
+    val headerBorderColor = C.BorderStrong
+    val density = LocalDensity.current
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(C.Card)
+            .border(1.dp, C.Border, RoundedCornerShape(10.dp)),
+    ) {
+        val minTableWidthPx = with(density) { maxWidth.roundToPx() }
+        val minColWidthPx = with(density) { 64.dp.roundToPx() }
+        val maxColWidthPx = with(density) { 260.dp.roundToPx() }
+        val strokePx = with(density) { 1.dp.toPx() }
+        val metrics = remember(table, minTableWidthPx) { TableMetrics() }
+
+        Box(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+            Layout(
+                content = {
+                    allRows.forEachIndexed { r, row ->
+                        val isHeader = r == 0
+                        for (c in 0 until colCount) {
+                            val cellText = row.getOrElse(c) { "" }
+                            val align = table.alignments.getOrElse(c) { TableAlign.Start }
+                            val textAlign = when (align) {
+                                TableAlign.Start -> TextAlign.Start
+                                TableAlign.Center -> TextAlign.Center
+                                TableAlign.End -> TextAlign.End
+                            }
+                            val boxAlign = when (align) {
+                                TableAlign.Start -> Alignment.CenterStart
+                                TableAlign.Center -> Alignment.Center
+                                TableAlign.End -> Alignment.CenterEnd
+                            }
+                            val (annotated, inlineMap) = remember(cellText, latexConfig) {
+                                val map = mutableMapOf<String, InlineTextContent>()
+                                val str = inlineText(cellText, measurer, latexConfig, map)
+                                str to map
+                            }
+                            Box(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                contentAlignment = boxAlign,
+                            ) {
+                                Text(
+                                    text = annotated,
+                                    inlineContent = inlineMap,
+                                    color = if (isHeader) C.Text else bodyColor,
+                                    fontSize = 13.5.sp,
+                                    lineHeight = 19.sp,
+                                    fontWeight = if (isHeader) FontWeight.SemiBold else FontWeight.Normal,
+                                    textAlign = textAlign,
+                                )
+                            }
+                        }
+                    }
+                },
+                modifier = Modifier.drawBehind {
+                    val colW = metrics.colWidths
+                    val rowH = metrics.rowHeights
+                    if (colW.isEmpty() || rowH.isEmpty()) return@drawBehind
+                    var y = 0f
+                    for (r in rowH.indices) {
+                        val h = rowH[r].toFloat()
+                        if (r == 0) {
+                            drawRect(color = headerBg, topLeft = Offset(0f, y), size = Size(size.width, h))
+                        } else if (r % 2 == 0) {
+                            drawRect(color = altRowBg, topLeft = Offset(0f, y), size = Size(size.width, h))
+                        }
+                        y += h
+                        if (r < rowH.lastIndex) {
+                            drawLine(
+                                color = if (r == 0) headerBorderColor else gridColor,
+                                start = Offset(0f, y),
+                                end = Offset(size.width, y),
+                                strokeWidth = strokePx,
+                            )
+                        }
+                    }
+                    var x = 0f
+                    for (c in 0 until colW.lastIndex) {
+                        x += colW[c].toFloat()
+                        drawLine(
+                            color = gridColor,
+                            start = Offset(x, 0f),
+                            end = Offset(x, size.height),
+                            strokeWidth = strokePx,
+                        )
+                    }
+                },
+            ) { measurables, _ ->
+                val colWidths = IntArray(colCount) { minColWidthPx }
+                for (r in 0 until rowCount) {
+                    for (c in 0 until colCount) {
+                        val idx = r * colCount + c
+                        if (idx < measurables.size) {
+                            val intrinsic = measurables[idx].maxIntrinsicWidth(Constraints.Infinity)
+                            colWidths[c] = maxOf(colWidths[c], intrinsic.coerceIn(minColWidthPx, maxColWidthPx))
+                        }
+                    }
+                }
+                val naturalTotal = colWidths.sum()
+                if (naturalTotal in 1 until minTableWidthPx) {
+                    val extra = minTableWidthPx - naturalTotal
+                    var distributed = 0
+                    for (c in 0 until colCount) {
+                        val share = if (c == colCount - 1) extra - distributed else (extra.toLong() * colWidths[c] / naturalTotal).toInt()
+                        colWidths[c] += share
+                        distributed += share
+                    }
+                }
+
+                val placeables = Array(rowCount) { r ->
+                    Array(colCount) { c ->
+                        val idx = r * colCount + c
+                        measurables[idx].measure(
+                            Constraints(minWidth = colWidths[c], maxWidth = colWidths[c], minHeight = 0, maxHeight = Constraints.Infinity),
+                        )
+                    }
+                }
+                val rowHeights = IntArray(rowCount) { r ->
+                    placeables[r].maxOfOrNull { it.height } ?: 0
+                }
+                metrics.colWidths = colWidths
+                metrics.rowHeights = rowHeights
+
+                val totalWidth = colWidths.sum()
+                val totalHeight = rowHeights.sum()
+                layout(totalWidth, totalHeight) {
+                    var y = 0
+                    for (r in 0 until rowCount) {
+                        var x = 0
+                        val rh = rowHeights[r]
+                        for (c in 0 until colCount) {
+                            val p = placeables[r][c]
+                            val yOffset = (rh - p.height) / 2
+                            p.placeRelative(x, y + yOffset)
+                            x += colWidths[c]
+                        }
+                        y += rh
+                    }
                 }
             }
         }
@@ -173,6 +361,72 @@ fun LatexMathBlock(formula: String, modifier: Modifier = Modifier) {
 private val Color_Body get() = C.Text.copy(alpha = 0.92f)
 // Translucent tint so Android's BackgroundColorSpan doesn't paint over Compose's selection highlight.
 private val Color_InlineCodeBg get() = C.Text.copy(alpha = if (C.palette.dark) 0.11f else 0.08f)
+
+private val TABLE_SEP_CELL_RE = Regex("^:?-{1,}:?$")
+
+/** Splits a GFM Markdown table row into trimmed cells, preserving escaped pipes (`\|`) and pipes inside inline code. */
+internal fun splitTableRow(line: String): List<String> {
+    var s = line.trim()
+    if (s.startsWith("|")) s = s.substring(1)
+    if (s.endsWith("|")) {
+        var backslashes = 0
+        var idx = s.length - 2
+        while (idx >= 0 && s[idx] == '\\') { backslashes++; idx-- }
+        if (backslashes % 2 == 0) s = s.substring(0, s.length - 1)
+    }
+    val cells = mutableListOf<String>()
+    val cur = StringBuilder()
+    var i = 0
+    var codeFenceLen = 0
+    while (i < s.length) {
+        val ch = s[i]
+        if (ch == '\\' && i + 1 < s.length && s[i + 1] == '|') {
+            cur.append('|')
+            i += 2
+            continue
+        }
+        if (ch == '`') {
+            var run = 0
+            while (i + run < s.length && s[i + run] == '`') run++
+            if (codeFenceLen == 0) codeFenceLen = run
+            else if (run == codeFenceLen) codeFenceLen = 0
+            repeat(run) { cur.append('`') }
+            i += run
+            continue
+        }
+        if (ch == '|' && codeFenceLen == 0) {
+            cells.add(cur.toString().trim())
+            cur.clear()
+            i++
+            continue
+        }
+        cur.append(ch)
+        i++
+    }
+    cells.add(cur.toString().trim())
+    return cells
+}
+
+/** Parses a GFM table delimiter row (e.g. `| :--- | :---: | ---: |`), or returns null if [line] is not one. */
+internal fun parseTableSeparator(line: String): List<TableAlign>? {
+    if (!line.contains('|')) return null
+    val cells = splitTableRow(line)
+    if (cells.isEmpty()) return null
+    val aligns = ArrayList<TableAlign>(cells.size)
+    for (cell in cells) {
+        if (!TABLE_SEP_CELL_RE.matches(cell)) return null
+        val left = cell.startsWith(":")
+        val right = cell.endsWith(":")
+        aligns.add(
+            when {
+                left && right -> TableAlign.Center
+                right -> TableAlign.End
+                else -> TableAlign.Start
+            },
+        )
+    }
+    return aligns
+}
 
 internal fun parseBlocks(text: String): List<Block> {
     val blocks = mutableListOf<Block>()
@@ -272,6 +526,37 @@ internal fun parseBlocks(text: String): List<Block> {
                 blocks.add(Heading(line.trimStart('#').trim()))
             }
             line.isBlank() -> flushProse()
+            line.contains('|') && i + 1 < lines.size && parseTableSeparator(lines[i + 1])?.let { sep ->
+                val headers = splitTableRow(line)
+                if (headers.isNotEmpty() && headers.size == sep.size) {
+                    flushProse()
+                    val colCount = headers.size
+                    val rows = mutableListOf<List<String>>()
+                    i += 2
+                    while (i < lines.size) {
+                        val rowLine = lines[i]
+                        val rowTrim = rowLine.trim()
+                        if (rowLine.isBlank() ||
+                            !rowLine.contains('|') ||
+                            rowTrim.startsWith("```") ||
+                            rowTrim.startsWith("$$") ||
+                            rowTrim.startsWith("\\[") ||
+                            rowLine.startsWith("#")
+                        ) {
+                            break
+                        }
+                        val rawCells = splitTableRow(rowLine)
+                        val normalized = List(colCount) { idx -> rawCells.getOrElse(idx) { "" } }
+                        rows.add(normalized)
+                        i++
+                    }
+                    blocks.add(TableBlock(headers, sep, rows))
+                    i-- // outer loop increments i
+                    true
+                } else {
+                    false
+                }
+            } == true -> {}
             else -> prose.appendLine(line.replace(Regex("^(\\s*)[-*] "), "$1• "))
         }
         i++

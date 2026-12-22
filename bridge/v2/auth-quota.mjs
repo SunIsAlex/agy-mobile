@@ -327,6 +327,7 @@ export function quotaBucketForModel(model) {
   if (m.includes('argon')) return 'gemini-argon';
   if (m.includes('carbon')) return 'gemini-carbon';
   if (m.includes('neon')) return 'gemini-neon';
+  if (m.includes('helium')) return 'gemini-helium';
   return 'gemini';
 }
 
@@ -338,19 +339,23 @@ export function windowForModel(model, windows) {
     matching = windows.filter((w) => w.id.startsWith('3p-') || w.id === 'five_hour' || w.id.startsWith('seven_day'));
   } else if (m.includes('carbon')) {
     matching = windows.filter((w) => w.id.includes('carbon'));
-    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('neon'));
+    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('neon') && !w.id.includes('helium'));
   } else if (m.includes('argon')) {
     matching = windows.filter((w) => w.id.includes('argon'));
-    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('carbon') && !w.id.includes('neon'));
+    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('carbon') && !w.id.includes('neon') && !w.id.includes('helium'));
   } else if (m.includes('neon')) {
     matching = windows.filter((w) => w.id.includes('neon'));
-    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon'));
+    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('helium'));
+    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-'));
+  } else if (m.includes('helium')) {
+    matching = windows.filter((w) => w.id.includes('helium'));
+    if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('neon'));
     if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-'));
   } else if (m.startsWith('gemini-')) {
-    matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('neon'));
+    matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('neon') && !w.id.includes('helium'));
     if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-'));
   } else {
-    matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('neon'));
+    matching = windows.filter((w) => w.id.startsWith('gemini-') && !w.id.includes('argon') && !w.id.includes('carbon') && !w.id.includes('neon') && !w.id.includes('helium'));
     if (!matching.length) matching = windows.filter((w) => w.id.startsWith('gemini-'));
     if (!matching.length) matching = windows.filter((w) => !w.id.startsWith('3p-'));
   }
@@ -374,6 +379,7 @@ export function probeModelForBucket(bucket, sessionModel) {
   if (bucket === 'gemini-argon') return 'gemini-4-argon';
   if (bucket === 'gemini-carbon') return 'gemini-4-carbon';
   if (bucket === 'gemini-neon') return 'gemini-4-neon';
+  if (bucket === 'gemini-helium') return 'gemini-helium';
   return HYBRID_SPILLOVER_MODEL;
 }
 
@@ -386,6 +392,7 @@ export function effectiveBucketForModel(model, windows) {
   if (id.includes('carbon')) return 'gemini-carbon';
   if (id.includes('argon')) return 'gemini-argon';
   if (id.includes('neon')) return 'gemini-neon';
+  if (id.includes('helium')) return 'gemini-helium';
   if (id.startsWith('gemini-')) return 'gemini';
   return logical;
 }

@@ -266,7 +266,7 @@ class V2WebSocketEndToEndTest {
             val assistantTexts = items2.filterIsInstance<AssistantItem>().map { it.text }
             assertEquals("Must not duplicate assistant items across WS reconnect + delta sync", 2, assistantTexts.size)
             assertTrue(assistantTexts.last().contains("model=gemini-4-neon-medium"))
-            assertTrue(assistantTexts.last().contains("mode=auto"))
+            assertTrue(assistantTexts.last().contains("mode=accept-edits"))
             assertTrue(assistantTexts.last().contains("thought=medium"))
 
             // 5. Proxy config + native interrupt

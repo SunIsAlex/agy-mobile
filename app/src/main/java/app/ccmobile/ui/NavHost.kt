@@ -451,16 +451,26 @@ private fun RenderScreen(screen: Screen, repository: Repository, nav: Nav) {
             Screen.Tasks -> TasksScreen(
                 repository,
                 onOpen = { nav.push(Screen.Session(it)) },
+                onSearch = { nav.push(Screen.Search) },
                 onSettings = { nav.push(Screen.Settings) },
                 onUsage = { nav.push(Screen.Usage) },
                 onProcesses = { nav.push(Screen.Processes) },
                 onTerminal = { nav.push(Screen.Terminal) },
             )
+            Screen.Search -> SearchScreen(
+                repository,
+                onBack = nav::pop,
+                onOpen = { sid, query, snippet ->
+                    nav.push(Screen.Session(sid, searchQuery = query, searchSnippet = snippet))
+                },
+            )
             is Screen.Session -> SessionScreen(
                 repository,
                 screen.sid,
                 onBack = nav::pop,
-                onDiff = { nav.push(Screen.Diff(screen.sid)) }
+                onDiff = { nav.push(Screen.Diff(screen.sid)) },
+                initialSearchQuery = screen.searchQuery,
+                initialSearchSnippet = screen.searchSnippet,
             )
             is Screen.Diff -> DiffScreen(
                 repository,

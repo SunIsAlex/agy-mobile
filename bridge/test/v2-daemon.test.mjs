@@ -420,12 +420,15 @@ test('v2 daemon: interactive approval vs YOLO, native session/cancel, proxy work
     assert.equal(afterAllow.msg.message.content[0].content, 'FAKE_ACP_OK');
     await ws.next((m) => m.ev === 'session' && m.session.id === s1 && m.session.status === 'idle');
 
-    // 2. Switch to YOLO (bypassPermissions): USE_TOOL auto-approves in 0ms without emitting ev=approval!
+    // 2. Switch to YOLO (bypassPermissions): USE_TOOL auto-approves in 0ms without emitting ev=approval,
+    // and maps to ACP 'accept-edits' (not 'auto', which forces agy's Linux namespace sandbox on).
     ws.send({ op: 'mode', sid: s1, mode: 'bypassPermissions' });
     await ws.next((m) => m.ev === 'session' && m.session.id === s1 && m.session.mode === 'bypassPermissions');
     ws.send({ op: 'send', sid: s1, text: 'Run USE_TOOL in yolo' });
     const yoloRes = await ws.next((m) => m.ev === 'cli' && m.sid === s1 && m.msg?.type === 'user' && m.msg.message?.content?.[0]?.content === 'FAKE_ACP_OK');
     assert.equal(yoloRes.msg.message.content[0].is_error, false);
+    const yoloMsg = await ws.next((m) => m.ev === 'cli' && m.sid === s1 && m.msg?.type === 'assistant' && /Run USE_TOOL in yolo/.test(m.msg.message?.content?.[0]?.text || ''));
+    assert.ok(yoloMsg.msg.message.content[0].text.includes('mode=accept-edits'), `expected mode=accept-edits, got: ${yoloMsg.msg.message.content[0].text}`);
     await ws.next((m) => m.ev === 'session' && m.session.id === s1 && m.session.status === 'idle' && m.session.requests === 2);
 
     // 3. Native interrupt (session/cancel) keeps process alive
@@ -457,6 +460,34 @@ test('v2 daemon: interactive approval vs YOLO, native session/cancel, proxy work
     const finalSess = await ws.next((m) => m.ev === 'session' && m.session.id === s1 && m.session.status === 'idle' && m.session.requests === 5);
     assert.equal(finalSess.session.billing, 'api');
     assert.ok(finalSess.session.costUsd > 0);
+
+    // 6. Interactive choice box (elicitation/create) works in YOLO mode too
+    ws.send({ op: 'send', sid: s1, text: 'Please ASK_CHOICE_BOX in v2' });
+    const elicitApproval = await ws.next((m) => m.ev === 'approval' && m.sid === s1);
+    assert.equal(elicitApproval.request.request.tool_name, 'ask_question');
+    assert.equal(elicitApproval.request.request.input.questions.length, 2);
+    ws.send({
+      op: 'permission',
+      sid: s1,
+      requestId: elicitApproval.request.request_id,
+      decision: 'allow',
+      answers: {
+        'Root method?': 'SukiSU-Ultra',
+        'Extra features?': 'TCP BBR',
+      },
+    });
+    await ws.next((m) => m.ev === 'approval_done' && m.requestId === elicitApproval.request.request_id);
+    const elicitReply = await ws.next((m) => m.ev === 'cli' && m.sid === s1 && m.msg?.type === 'assistant' && /ELICIT=/.test(m.msg.message?.content?.[0]?.text || ''));
+    assert.ok(elicitReply.msg.message.content[0].text.includes('ELICIT={"action":"accept","content":{"q1":"2","q2":["1"]}}'));
+    await ws.next((m) => m.ev === 'session' && m.session.id === s1 && m.session.status === 'idle');
+
+    // 7. Full-text search across sessions finds matches in SQLite transcript events
+    ws.send({ op: 'search_sessions', ref: 77, query: 'ASK_CHOICE_BOX' });
+    const searchRes = await ws.next((m) => m.ev === 'search_results' && m.ref === 77);
+    assert.equal(searchRes.query, 'ASK_CHOICE_BOX');
+    assert.equal(searchRes.results.length, 1);
+    assert.equal(searchRes.results[0].sid, s1);
+    assert.ok(searchRes.results[0].matches.some((m) => m.snippet.includes('ASK_CHOICE_BOX')));
 
     ws.send({ op: 'archive', sid: s1 });
     await ws.next((m) => m.ev === 'removed' && m.sid === s1);

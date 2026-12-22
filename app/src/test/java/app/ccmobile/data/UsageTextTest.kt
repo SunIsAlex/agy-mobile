@@ -27,6 +27,12 @@ class UsageTextTest {
                 efforts = listOf(EffortOption("low", "Low"), EffortOption("medium", "Medium"), EffortOption("high", "High"), EffortOption("xhigh", "XHigh")),
             ),
             ModelInfo(
+                id = "gemini-helium",
+                label = "Gemini Helium",
+                shortLabel = "Helium",
+                efforts = listOf(EffortOption("low", "Low"), EffortOption("medium", "Medium"), EffortOption("high", "High"), EffortOption("xhigh", "XHigh")),
+            ),
+            ModelInfo(
                 id = "gemini-pro-orchestrator-g1-pro",
                 label = "Orchestrator (Argon)",
                 shortLabel = "Orch (Argon)",
@@ -65,11 +71,16 @@ class UsageTextTest {
 
         assertEquals("4 Neon", modelLabel("gemini-4-neon", sampleCatalog))
         assertEquals("4 Neon", modelLabel("gemini-4-neon-xhigh", sampleCatalog))
+        assertEquals("Helium", modelLabel("gemini-helium", sampleCatalog))
+        assertEquals("Helium", modelLabel("gemini-helium-xhigh", sampleCatalog))
+        assertEquals("Helium", modelLabel("gemini-4-helium", sampleCatalog))
+        assertEquals("Gemini Helium", UsageText.modelName("gemini-4-helium", sampleCatalog))
         assertEquals("Orch (Neon)", modelLabel("gemini-pro-orchestrator-neon"))
         assertEquals("5 Quartz", modelLabel("gemini-5-quartz", sampleCatalog))
 
         val globalEfforts = listOf(EffortOption("low", "Low"), EffortOption("high", "High"), EffortOption("xhigh", "XHigh"))
         assertEquals(4, effortsForModel("gemini-4-neon", sampleCatalog, globalEfforts).size)
+        assertEquals(4, effortsForModel("gemini-4-helium", sampleCatalog, globalEfforts).size)
         assertEquals(listOf("low", "ultra"), effortsForModel("gemini-5-quartz", sampleCatalog, globalEfforts).map { it.id })
         assertTrue(effortsForModel("gemini-pro-orchestrator-g1-pro", sampleCatalog, globalEfforts).isEmpty())
         assertEquals(globalEfforts, effortsForModel("", sampleCatalog, globalEfforts))
@@ -82,6 +93,7 @@ class UsageTextTest {
         assertEquals("Gemini 4 Neon" to "7-day WTU window", UsageText.windowLabel("gemini-neon-wtu-weekly"))
         assertEquals("Gemini 4 Carbon" to "7-day WTU window", UsageText.windowLabel("gemini-carbon-wtu-weekly"))
         assertEquals("Gemini 4 Argon" to "7-day WTU window", UsageText.windowLabel("gemini-argon-wtu-weekly"))
+        assertEquals("Gemini Helium" to "7-day WTU window", UsageText.windowLabel("gemini-helium-wtu-weekly"))
         assertEquals("Claude & GPT" to "5-hour window", UsageText.windowLabel("3p-5h"))
     }
 
@@ -125,5 +137,11 @@ class UsageTextTest {
         val windowsWithNeon = windows + LimitWindow("gemini-neon-wtu-weekly", 0.512, 6000L)
         assertEquals("gemini-neon-wtu-weekly", UsageText.windowForModel("gemini-4-neon", windowsWithNeon)?.id)
         assertEquals("gemini-5h", UsageText.windowForModel("gemini-3.8-flash", windowsWithNeon)?.id)
+        assertEquals("gemini-5h", UsageText.windowForModel("gemini-helium", windowsWithNeon)?.id)
+
+        val windowsWithHelium = windowsWithNeon + LimitWindow("gemini-helium-wtu-weekly", 0.64, 7000L)
+        assertEquals("gemini-helium-wtu-weekly", UsageText.windowForModel("gemini-helium", windowsWithHelium)?.id)
+        assertEquals("gemini-helium-wtu-weekly", UsageText.windowForModel("gemini-4-helium", windowsWithHelium)?.id)
+        assertEquals("gemini-5h", UsageText.windowForModel("gemini-3.8-flash", windowsWithHelium)?.id)
     }
 }

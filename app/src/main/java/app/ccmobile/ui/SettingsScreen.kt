@@ -102,10 +102,28 @@ fun SettingsScreen(repository: Repository, onBack: (() -> Unit)?, onLogin: () ->
             else -> { waitingFor = kind; termuxPermission.launch(BridgeLauncher.PERMISSION) }
         }
     }
-    // Starting ends once the app connects (the bridge's pairing link does that) or after a while.
+    // Starting ends once the app connects, Termux reports completion/failure, or it times out.
+    LaunchedEffect(Unit) {
+        repository.bridgeStartEvents.collect { outcome ->
+            host = settings.host
+            port = settings.port.toString()
+            token = settings.token
+            if (!outcome.ok && starting == outcome.kind) starting = null
+        }
+    }
     LaunchedEffect(starting, conn) {
-        if (starting != null && conn is ConnState.Connected && settings.port == starting?.port) starting = null
-        else if (starting != null) { kotlinx.coroutines.delay(45_000); starting = null }
+        if (starting != null && conn is ConnState.Connected && settings.port == starting?.port && settings.host in setOf("127.0.0.1", "localhost")) {
+            host = settings.host
+            port = settings.port.toString()
+            token = settings.token
+            starting = null
+        } else if (starting != null) {
+            kotlinx.coroutines.delay(25_000)
+            if (starting != null) {
+                starting = null
+                repository.reportError("Timed out waiting for Termux. Check allow-external-apps = true in ~/.termux/termux.properties.")
+            }
+        }
     }
     var notify by remember { mutableStateOf(settings.notify && Notifier.canPost(context)) }
     // Who AGY on the connected bridge is signed in as; checked again after logging in or returning from browser.

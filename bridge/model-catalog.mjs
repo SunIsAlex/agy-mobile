@@ -307,15 +307,15 @@ export function groupModelEntries(rawEntries) {
   return { models, efforts };
 }
 
-/**
- * Finds a model entry in [catalog] by base ID, variant ID, or base+effort suffix.
- * Returns `{ entry, suffixEffort }` or `null`.
- */
-export function findCatalogModel(catalog, rawModel) {
-  const text = String(rawModel ?? '').trim();
-  if (!text) return null;
+function geminiGenerationAlias(text) {
+  const clean = String(text ?? '').trim();
+  if (/^gemini-4-/i.test(clean)) return clean.replace(/^gemini-4-/i, 'gemini-');
+  if (/^gemini-(?!\d)/i.test(clean)) return clean.replace(/^gemini-/i, 'gemini-4-');
+  return null;
+}
+
+function findCatalogModelExact(list, text) {
   const lower = text.toLowerCase();
-  const list = Array.isArray(catalog?.models) ? catalog.models : [];
 
   for (const entry of list) {
     if (String(entry.id).toLowerCase() === lower) {
@@ -345,6 +345,21 @@ export function findCatalogModel(catalog, rawModel) {
   return null;
 }
 
+/**
+ * Finds a model entry in [catalog] by base ID, variant ID, or base+effort suffix.
+ * Also handles optional Gemini generation aliases (e.g. `gemini-4-helium` <-> `gemini-helium`).
+ * Returns `{ entry, suffixEffort }` or `null`.
+ */
+export function findCatalogModel(catalog, rawModel) {
+  const text = String(rawModel ?? '').trim();
+  if (!text) return null;
+  const list = Array.isArray(catalog?.models) ? catalog.models : [];
+  const direct = findCatalogModelExact(list, text);
+  if (direct) return direct;
+  const alias = geminiGenerationAlias(text);
+  return alias ? findCatalogModelExact(list, alias) : null;
+}
+
 function normalizeQuerySlug(s) {
   return String(s ?? '').toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-|-$/g, '');
 }
@@ -363,7 +378,11 @@ export function resolveCatalogModelQuery(catalog, query) {
   if (list.length === 0) return raw;
 
   const exact = findCatalogModel(catalog, raw);
-  if (exact) return exact.suffixEffort ? raw : exact.entry.id;
+  if (exact) {
+    if (!exact.suffixEffort) return exact.entry.id;
+    const matchedVar = (exact.entry.efforts ?? []).find((e) => e.id === exact.suffixEffort)?.variantId;
+    return matchedVar || `${exact.entry.id}-${exact.suffixEffort}`;
+  }
 
   const byLabel = list.find(
     (m) => String(m.label ?? '').toLowerCase() === lower || String(m.shortLabel ?? '').toLowerCase() === lower,
@@ -371,14 +390,19 @@ export function resolveCatalogModelQuery(catalog, query) {
   if (byLabel) return byLabel.id;
 
   const slug = normalizeQuerySlug(raw);
+  const aliasSlug = geminiGenerationAlias(slug);
   const bySlug = list.find((m) => (
     normalizeQuerySlug(m.id) === slug ||
     normalizeQuerySlug(m.label) === slug ||
-    normalizeQuerySlug(m.shortLabel) === slug
+    normalizeQuerySlug(m.shortLabel) === slug ||
+    (aliasSlug && (
+      normalizeQuerySlug(m.id) === aliasSlug ||
+      normalizeQuerySlug(m.label) === aliasSlug
+    ))
   ));
   if (bySlug) return bySlug.id;
 
-  // Substring/keyword search (e.g. "/model neon" -> gemini-4-neon, "/model orchestrator" -> orchestrator).
+  // Substring/keyword search (e.g. "/model neon" -> gemini-4-neon, "/model gemini 4 helium" -> gemini-helium).
   const wantsOrch = lower.includes('orch');
   const pools = wantsOrch
     ? [list]
@@ -389,8 +413,11 @@ export function resolveCatalogModelQuery(catalog, query) {
       const idLow = String(m.id ?? '').toLowerCase();
       const lblLow = String(m.label ?? '').toLowerCase();
       const shortLow = String(m.shortLabel ?? '').toLowerCase();
+      const idSlug = normalizeQuerySlug(m.id);
+      const lblSlug = normalizeQuerySlug(m.label);
       return idLow.includes(lower) || lblLow.includes(lower) || shortLow.includes(lower)
-        || (slug && (normalizeQuerySlug(m.id).includes(slug) || normalizeQuerySlug(m.label).includes(slug)));
+        || (slug && (idSlug.includes(slug) || lblSlug.includes(slug)))
+        || (aliasSlug && (idSlug.includes(aliasSlug) || lblSlug.includes(aliasSlug)));
     });
     if (hit) return hit.id;
   }

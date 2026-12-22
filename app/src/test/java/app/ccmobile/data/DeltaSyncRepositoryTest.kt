@@ -30,7 +30,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 class DeltaSyncRepositoryTest {
 
-    private class InMemoryPrefs : SharedPreferences {
+    internal class InMemoryPrefs : SharedPreferences {
         private val data = ConcurrentHashMap<String, Any>()
         private val listeners = ConcurrentHashMap.newKeySet<SharedPreferences.OnSharedPreferenceChangeListener>()
 

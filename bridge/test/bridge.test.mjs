@@ -3161,3 +3161,275 @@ test('dynamic models & effort discovery works end-to-end without hardcoded model
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('ccm-bridge ACP keeper mode supports interactive choice boxes (elicitation/create) for accept and skip', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-acp-elicit-'));
+  const stateDir = path.join(tmp, 'state');
+  const repo = path.join(tmp, 'repos', 'proj');
+  fs.mkdirSync(repo, { recursive: true });
+  const fakeAcp = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-acp.mjs');
+  const wrapper = path.join(tmp, 'agy-acp-wrapper.sh');
+  fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${fakeAcp}" "$@"\n`, { mode: 0o755 });
+
+  const port = await freePort();
+  const bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, {
+    CCM_LEGACY_PROTO: '0',
+    CCM_BRIDGE_ENGINE: 'v1',
+    CCM_AGY_PROTOCOL: 'acp',
+    CCM_AGY_BIN: wrapper,
+    CCM_CLAUDE_BIN: wrapper,
+  });
+  try {
+    const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+    const c = connect(port);
+    c.send({ op: 'hello', token });
+    await c.next((m) => m.ev === 'hello');
+    await c.next((m) => m.ev === 'sessions');
+
+    // 1. Start in YOLO mode — choice box STILL pops up via elicitation/create!
+    c.send({ op: 'start', ref: 1, cwd: repo, prompt: 'Please ASK_CHOICE_BOX now', mode: 'bypassPermissions' });
+    const { session } = await c.next((m) => m.ev === 'started' && m.ref === 1);
+    const approval = await c.next((m) => m.ev === 'approval' && m.sid === session.id);
+    assert.equal(approval.request.request.tool_name, 'ask_question');
+    const qs = approval.request.request.input.questions;
+    assert.equal(qs.length, 2);
+    assert.equal(qs[0].question, 'Root method?');
+    assert.equal(qs[0].multiSelect, false);
+    assert.equal(qs[1].question, 'Extra features?');
+    assert.equal(qs[1].multiSelect, true);
+
+    c.send({
+      op: 'permission',
+      sid: session.id,
+      requestId: approval.request.request_id,
+      decision: 'allow',
+      answers: {
+        'Root method?': 'KernelSU-Next',
+        'Extra features?': 'TCP BBR, ZRAM ZSTD, WireGuard',
+      },
+    });
+    const reply1 = await c.next((m) => m.ev === 'cli' && m.sid === session.id && m.msg?.type === 'assistant' && /ELICIT=/.test(m.msg.message?.content?.find((b) => b.type === 'text')?.text || ''));
+    const text1 = reply1.msg.message.content.find((b) => b.type === 'text').text;
+    assert.ok(text1.includes('ELICIT={"action":"accept","content":{"q1":"1","q2":["1","2"],"q2_other":"WireGuard"}}'), text1);
+    await c.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.status === 'idle');
+
+    // 2. Skip (decision='allow', no answers) -> sends action='decline'
+    c.send({ op: 'send', sid: session.id, text: 'Run ASK_CHOICE_BOX skip test' });
+    const approval2 = await c.next((m) => m.ev === 'approval' && m.sid === session.id);
+    c.send({
+      op: 'permission',
+      sid: session.id,
+      requestId: approval2.request.request_id,
+      decision: 'allow',
+    });
+    const reply2 = await c.next((m) => m.ev === 'cli' && m.sid === session.id && m.msg?.type === 'assistant' && /ELICIT=/.test(m.msg.message?.content?.find((b) => b.type === 'text')?.text || ''));
+    const text2 = reply2.msg.message.content.find((b) => b.type === 'text').text;
+    assert.ok(text2.includes('ELICIT={"action":"decline"}'), text2);
+    await c.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.status === 'idle');
+    c.end();
+  } finally {
+    await stopAll(bridge, stateDir);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('reattaching to a keeper with exit.json on startup clears link and allows subsequent messages', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-reboot-exit-'));
+  const stateDir = path.join(tmp, 'state');
+  const repo = path.join(tmp, 'repos', 'proj');
+  fs.mkdirSync(repo, { recursive: true });
+  const fakeAcp = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-acp.mjs');
+  const wrapper = path.join(tmp, 'agy-acp-wrapper.sh');
+  fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${fakeAcp}" "$@"\n`, { mode: 0o755 });
+
+  const env = {
+    CCM_LEGACY_PROTO: '0',
+    CCM_BRIDGE_ENGINE: 'v1',
+    CCM_AGY_PROTOCOL: 'acp',
+    CCM_AGY_BIN: wrapper,
+    CCM_CLAUDE_BIN: wrapper,
+  };
+  const port = await freePort();
+  let bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, env);
+  try {
+    const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+    const c1 = connect(port);
+    c1.send({ op: 'hello', token });
+    await c1.next((m) => m.ev === 'hello');
+    await c1.next((m) => m.ev === 'sessions');
+
+    c1.send({ op: 'start', ref: 1, cwd: repo, prompt: 'Pre-reboot turn', mode: 'bypassPermissions' });
+    const { session } = await c1.next((m) => m.ev === 'started' && m.ref === 1);
+    await c1.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.status === 'idle');
+    c1.end();
+
+    // Stop bridge cleanly, then stop the keeper so keeper.json + exit.json both remain on disk (just like phone reboot).
+    const keeperDir = path.join(stateDir, 'keepers', session.id);
+    const keeperInfo = JSON.parse(fs.readFileSync(path.join(keeperDir, 'keeper.json'), 'utf8'));
+    bridge.kill('SIGTERM');
+    await new Promise((r) => bridge.once('exit', r));
+    try { process.kill(keeperInfo.pid, 'SIGTERM'); } catch {}
+    for (let i = 0; i < 60 && !fs.existsSync(path.join(keeperDir, 'exit.json')); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(fs.existsSync(path.join(keeperDir, 'keeper.json')));
+    assert.ok(fs.existsSync(path.join(keeperDir, 'exit.json')));
+
+    // Restart bridge: it must NOT leave a closed zombie KeeperLink on session.link.
+    bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, env);
+    const c2 = connect(port);
+    c2.send({ op: 'hello', token });
+    await c2.next((m) => m.ev === 'hello');
+    const sessEv = await c2.next((m) => m.ev === 'sessions');
+    const restored = sessEv.sessions.find((s) => s.id === session.id);
+    assert.ok(restored);
+    assert.equal(restored.status, 'idle');
+    assert.equal(restored.running, false);
+
+    // Sending a message post-reboot must spawn a fresh keeper and receive a reply.
+    c2.send({ op: 'subscribe', sid: session.id });
+    c2.send({ op: 'send', sid: session.id, text: 'Post-reboot check' });
+    const reply = await c2.next((m) => m.ev === 'cli' && m.sid === session.id && m.msg?.type === 'assistant' && /Post-reboot check/.test(m.msg.message?.content?.find((b) => b.type === 'text')?.text || ''), 10_000);
+    assert.ok(reply);
+    await c2.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.status === 'idle');
+    c2.end();
+  } finally {
+    await stopAll(bridge, stateDir);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ACP keeper reattaches cleanly across a bridge restart mid-turn and handles follow-up prompts', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-acp-reattach-'));
+  const stateDir = path.join(tmp, 'state');
+  const repo = path.join(tmp, 'repos', 'proj');
+  const logFile = path.join(tmp, 'fake-acp.jsonl');
+  fs.mkdirSync(repo, { recursive: true });
+  const fakeAcp = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-acp.mjs');
+  const wrapper = path.join(tmp, 'agy-acp-wrapper.sh');
+  fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${fakeAcp}" "$@"\n`, { mode: 0o755 });
+
+  const env = {
+    CCM_LEGACY_PROTO: '0',
+    CCM_BRIDGE_ENGINE: 'v1',
+    CCM_AGY_PROTOCOL: 'acp',
+    CCM_AGY_BIN: wrapper,
+    CCM_CLAUDE_BIN: wrapper,
+    FAKE_ACP_LOG: logFile,
+  };
+  const port = await freePort();
+  let bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, env);
+  try {
+    const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+    const c1 = connect(port);
+    c1.send({ op: 'hello', token });
+    await c1.next((m) => m.ev === 'hello');
+    await c1.next((m) => m.ev === 'sessions');
+
+    c1.send({ op: 'start', ref: 1, cwd: repo, prompt: 'SLOW_FINISH:1500 mid-turn restart', mode: 'bypassPermissions' });
+    const { session } = await c1.next((m) => m.ev === 'started' && m.ref === 1);
+    c1.send({ op: 'subscribe', sid: session.id });
+    // Wait until the first chunk is emitted so we know session/prompt is actively in-flight.
+    await c1.next((m) => m.ev === 'cli' && m.sid === session.id && m.msg?.type === 'stream_event' && /Working/.test(m.msg.text_delta || ''));
+    c1.end();
+
+    // Restart bridge while the ACP turn is still running under its keeper.
+    bridge.kill('SIGTERM');
+    await new Promise((r) => bridge.once('exit', r));
+    bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, env);
+
+    const c2 = connect(port);
+    c2.send({ op: 'hello', token });
+    await c2.next((m) => m.ev === 'hello');
+    const sessEv = await c2.next((m) => m.ev === 'sessions');
+    const cur = sessEv.sessions.find((s) => s.id === session.id);
+    assert.ok(cur);
+    if (cur.status !== 'idle') {
+      await c2.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.status === 'idle', 10_000);
+    }
+
+    // Follow-up message must reuse the existing initialized ACP keeper without re-running initialize.
+    c2.send({ op: 'subscribe', sid: session.id });
+    c2.send({ op: 'send', sid: session.id, text: 'After mid-turn reattach' });
+    const reply = await c2.next((m) => m.ev === 'cli' && m.sid === session.id && m.msg?.type === 'assistant' && /After mid-turn reattach/.test(m.msg.message?.content?.find((b) => b.type === 'text')?.text || ''), 10_000);
+    assert.ok(reply);
+    await c2.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.status === 'idle');
+    c2.end();
+
+    const initCalls = fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.event === 'initialize');
+    assert.equal(initCalls.length, 1, 'reattached ACP keeper should not receive a duplicate initialize');
+  } finally {
+    await stopAll(bridge, stateDir);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ccm-bridge executes /mcp, /plugin, /hooks, and /help slash commands cleanly', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ccm-mcp-slash-'));
+  const stateDir = path.join(tmp, 'state');
+  const repo = path.join(tmp, 'repos', 'proj');
+  const logFile = path.join(tmp, 'fake-acp.jsonl');
+  fs.mkdirSync(repo, { recursive: true });
+  const fakeAcp = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-acp.mjs');
+  const wrapper = path.join(tmp, 'agy-acp-wrapper.sh');
+  fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${fakeAcp}" "$@"\n`, { mode: 0o755 });
+
+  const port = await freePort();
+  const bridge = await startBridge(stateDir, path.join(tmp, 'repos'), port, {
+    CCM_LEGACY_PROTO: '0',
+    CCM_BRIDGE_ENGINE: 'v1',
+    CCM_AGY_PROTOCOL: 'acp',
+    CCM_AGY_BIN: wrapper,
+    CCM_CLAUDE_BIN: wrapper,
+    FAKE_ACP_LOG: logFile,
+  });
+  try {
+    const token = fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim();
+    const c = connect(port);
+    c.send({ op: 'hello', token });
+    await c.next((m) => m.ev === 'hello');
+    await c.next((m) => m.ev === 'sessions');
+
+    // Bare `/mcp` runs `agy mcp list` and renders a Markdown table + usage hints.
+    c.send({ op: 'start', ref: 1, cwd: repo, prompt: '/mcp', mode: 'bypassPermissions' });
+    const { session } = await c.next((m) => m.ev === 'started' && m.ref === 1);
+    const mcpListEv = await c.next((m) => m.ev === 'cli' && m.sid === session.id && m.msg?.type === 'assistant');
+    const mcpListText = mcpListEv.msg.message.content.find((b) => b.type === 'text')?.text || '';
+    assert.match(mcpListText, /\| Name \| Type \| Status \| Command \/ URL \|/);
+    assert.match(mcpListText, /colab-mcp/);
+    assert.match(mcpListText, /\/mcp add <name>/);
+    await c.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.status === 'idle');
+
+    // `/mcp add` with quoted header parses arguments properly and notes next-turn reload.
+    c.send({ op: 'send', sid: session.id, text: '/mcp add --header "Authorization: Bearer tok" docs https://example.com/mcp' });
+    const mcpAddEv = await c.next((m) => m.ev === 'cli' && m.sid === session.id && m.msg?.type === 'assistant');
+    const mcpAddText = mcpAddEv.msg.message.content.find((b) => b.type === 'text')?.text || '';
+    assert.match(mcpAddText, /MCP add:/);
+    assert.match(mcpAddText, /reload updated MCP servers on the next turn/);
+    await c.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.status === 'idle');
+
+    // `/plugin` runs `agy plugin list`.
+    c.send({ op: 'send', sid: session.id, text: '/plugin' });
+    const pluginEv = await c.next((m) => m.ev === 'cli' && m.sid === session.id && m.msg?.type === 'assistant');
+    const pluginText = pluginEv.msg.message.content.find((b) => b.type === 'text')?.text || '';
+    assert.match(pluginText, /No plugins installed\./);
+    assert.match(pluginText, /\/plugin install/);
+    await c.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.status === 'idle');
+
+    // `/hooks` runs via print mode.
+    c.send({ op: 'send', sid: session.id, text: '/hooks' });
+    const hooksEv = await c.next((m) => m.ev === 'cli' && m.sid === session.id && m.msg?.type === 'assistant');
+    const hooksText = hooksEv.msg.message.content.find((b) => b.type === 'text')?.text || '';
+    assert.match(hooksText, /Executed slash command: \/hooks/);
+    await c.next((m) => m.ev === 'session' && m.session.id === session.id && m.session.status === 'idle');
+
+    // Verify exact parsed CLI args sent to `agy mcp add`
+    const logs = fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const addCall = logs.find((e) => e.event === 'mcp' && e.args?.[0] === 'add');
+    assert.deepEqual(addCall?.args, ['add', '--header', 'Authorization: Bearer tok', 'docs', 'https://example.com/mcp']);
+    c.end();
+  } finally {
+    await stopAll(bridge, stateDir);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

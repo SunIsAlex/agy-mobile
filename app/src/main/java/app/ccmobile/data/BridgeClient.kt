@@ -72,6 +72,8 @@ class BridgeClient(private val scope: CoroutineScope) {
     @Volatile private var wsOutput: OutputStream? = null
     @Volatile private var ndjsonWriter: BufferedWriter? = null
     private val writeLock = Mutex()
+    // One at a time and in call order, so a stop can never overtake the message it is meant to stop.
+    private val writer = Dispatchers.IO.limitedParallelism(1)
     private val rng = SecureRandom()
 
     fun connect(config: BridgeConfig) {
@@ -86,7 +88,7 @@ class BridgeClient(private val scope: CoroutineScope) {
         _state.value = ConnState.Idle
     }
 
-    suspend fun send(message: JsonObject): Boolean = withContext(Dispatchers.IO) {
+    suspend fun send(message: JsonObject): Boolean = withContext(writer) {
         writeLock.withLock {
             val wsOut = wsOutput
             if (wsOut != null) {
@@ -220,6 +222,7 @@ class BridgeClient(private val scope: CoroutineScope) {
         socket = s
         s.connect(InetSocketAddress(config.host, config.port), 5_000)
         s.keepAlive = true
+        s.tcpNoDelay = true // a tap on Stop must not wait for the last message's ACK
         s.soTimeout = 5_000
 
         val nonce = ByteArray(16).also { rng.nextBytes(it) }
@@ -411,6 +414,7 @@ class BridgeClient(private val scope: CoroutineScope) {
             if (existingSocket == null) {
                 s.connect(InetSocketAddress(config.host, config.port), 5_000)
                 s.keepAlive = true
+                s.tcpNoDelay = true
             }
             val inp = existingInput ?: BufferedInputStream(s.getInputStream())
             val reader = LineReader(inp.reader(Charsets.UTF_8), MAX_LINE_CHARS)
@@ -482,7 +486,8 @@ class BridgeClient(private val scope: CoroutineScope) {
 
     private fun writeMaskedWsFrame(out: OutputStream, opcode: Int, payload: ByteArray) {
         val len = payload.size
-        val header = ByteArrayOutputStream(14)
+        // Header and payload go out in one write: as two, the second could be held back for an ACK.
+        val header = ByteArrayOutputStream(14 + len)
         header.write(0x80 or (opcode and 0x0F))
         when {
             len < 126 -> header.write(0x80 or len)
@@ -499,10 +504,11 @@ class BridgeClient(private val scope: CoroutineScope) {
         }
         val mask = ByteArray(4).also { rng.nextBytes(it) }
         header.write(mask)
-        val masked = payload.copyOf()
-        for (i in masked.indices) masked[i] = (masked[i].toInt() xor mask[i and 3].toInt()).toByte()
-        out.write(header.toByteArray())
-        out.write(masked)
+        val start = header.size()
+        header.write(payload)
+        val frame = header.toByteArray()
+        for (i in payload.indices) frame[start + i] = (frame[start + i].toInt() xor mask[i and 3].toInt()).toByte()
+        out.write(frame)
         out.flush()
     }
 

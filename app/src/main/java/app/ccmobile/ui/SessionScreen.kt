@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -81,6 +82,7 @@ import app.ccmobile.data.PendingAttachment
 import app.ccmobile.data.PermissionItem
 import app.ccmobile.data.Repository
 import app.ccmobile.data.SessionSummary
+import app.ccmobile.data.SkillInfo
 import app.ccmobile.data.StepItem
 import app.ccmobile.data.StepsText
 import app.ccmobile.data.SwarmBoardMessage
@@ -94,7 +96,14 @@ import app.ccmobile.data.UserItem
 import app.ccmobile.data.VoiceInput
 
 @Composable
-fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDiff: () -> Unit) {
+fun SessionScreen(
+    repository: Repository,
+    sid: String,
+    onBack: () -> Unit,
+    onDiff: () -> Unit,
+    initialSearchQuery: String? = null,
+    initialSearchSnippet: String? = null,
+) {
     DisposableEffect(sid) {
         repository.open(sid)
         onDispose { repository.close(sid) }
@@ -121,6 +130,8 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
     val liveSteps = session?.steps?.takeIf { it.isNotEmpty() } ?: transcriptStepsMap[sid].orEmpty()
     val approval = approvals.firstOrNull { it.sid == sid }
     val working = session?.status == "working"
+    val stoppingLocal by repository.stopping.collectAsStateWithLifecycle()
+    val stopping = session?.isActive == true && (session.stopping || sid in stoppingLocal)
     val boardState = swarmBoards[sid]
     val swarmSummary = boardState?.swarm ?: session?.swarm
     val hasSwarm = swarmSummary != null && swarmSummary.members.isNotEmpty()
@@ -150,9 +161,33 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
     val listState = rememberLazyListState()
     val atBottom by remember { derivedStateOf { !listState.canScrollForward } }
     val lastSize = (items?.lastOrNull() as? AssistantItem)?.text?.length ?: 0
-    LaunchedEffect(items?.size, lastSize) {
-        if (!items.isNullOrEmpty() && (atBottom || listState.firstVisibleItemIndex == 0)) listState.scrollToItem(items.size - 1, Int.MAX_VALUE / 2)
+
+    var activeSearchQuery by rememberSaveable(sid, initialSearchQuery) { mutableStateOf(initialSearchQuery?.trim().orEmpty()) }
+    val matchingIndices = remember(items, activeSearchQuery) {
+        if (activeSearchQuery.isBlank() || items.isNullOrEmpty()) emptyList()
+        else SessionSearchHelper.findMatchingItemIndices(items, activeSearchQuery)
     }
+    var matchPos by remember(sid, activeSearchQuery) { mutableIntStateOf(-1) }
+    var searchScrolled by remember(sid, activeSearchQuery) { mutableStateOf(false) }
+
+    LaunchedEffect(items?.size, activeSearchQuery, matchingIndices) {
+        if (activeSearchQuery.isNotBlank() && !items.isNullOrEmpty() && !searchScrolled) {
+            if (matchingIndices.isNotEmpty()) {
+                val initPos = SessionSearchHelper.bestInitialMatchPosition(items, matchingIndices, initialSearchSnippet)
+                matchPos = initPos
+                searchScrolled = true
+                listState.scrollToItem(matchingIndices[initPos])
+            } else {
+                searchScrolled = true
+            }
+        }
+    }
+    LaunchedEffect(items?.size, lastSize, activeSearchQuery) {
+        if (activeSearchQuery.isBlank() && !items.isNullOrEmpty() && (atBottom || listState.firstVisibleItemIndex == 0)) {
+            listState.scrollToItem(items.size - 1, Int.MAX_VALUE / 2)
+        }
+    }
+    val focusedItemIndex = if (activeSearchQuery.isNotBlank() && matchPos in matchingIndices.indices) matchingIndices[matchPos] else -1
 
     Column(Modifier.fillMaxSize().background(C.Bg).safeDrawingPadding().imePadding()) {
         Row(Modifier.padding(start = 4.dp, end = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -166,7 +201,7 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
                 }
                 Text(
                     listOfNotNull(
-                        session?.let { statusStyle(it.status).label },
+                        session?.let { if (stopping) "Stopping…" else statusStyle(it.status).label },
                         session?.repoName,
                         activeModelBadge,
                         session?.effort?.let { "${effortLabel(it, sessionModelEfforts)} effort" },
@@ -215,7 +250,12 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
                     )
                 }
             }
-            if (working) IconBtn(R.drawable.ic_stop, "Interrupt AGY", { repository.interrupt(sid) })
+            if (session?.isActive == true) {
+                IconBtn(
+                    R.drawable.ic_stop, if (stopping) "Force stop AGY" else "Interrupt AGY",
+                    { repository.interrupt(sid) }, tint = if (stopping) C.Red else C.Text,
+                )
+            }
             var menu by remember { mutableStateOf(false) }
             var modeMenu by remember { mutableStateOf(false) }
             var modelMenu by remember { mutableStateOf(false) }
@@ -312,6 +352,58 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
             }
         }
 
+        if (activeSearchQuery.isNotBlank() && tab == 0) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(C.Surface2)
+                    .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    if (matchingIndices.isEmpty()) "No message match for \"$activeSearchQuery\""
+                    else "Match ${matchPos + 1}/${matchingIndices.size} · \"$activeSearchQuery\"",
+                    color = C.TextSoft,
+                    fontSize = 12.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (matchingIndices.size > 1) {
+                    Text(
+                        "Prev",
+                        color = C.ClayText,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) {
+                                val nextPos = if (matchPos <= 0) matchingIndices.lastIndex else matchPos - 1
+                                matchPos = nextPos
+                                uiScope.launch { listState.animateScrollToItem(matchingIndices[nextPos]) }
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                    Text(
+                        "Next",
+                        color = C.ClayText,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) {
+                                val nextPos = (matchPos + 1) % matchingIndices.size
+                                matchPos = nextPos
+                                uiScope.launch { listState.animateScrollToItem(matchingIndices[nextPos]) }
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+                IconBtn(R.drawable.ic_x, "Close search", onClick = { activeSearchQuery = "" })
+            }
+        }
+
         if (tab == 1 && swarmSummary != null) {
             SwarmBoardPane(
                 swarm = swarmSummary,
@@ -336,8 +428,23 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                items(items, key = { it.key }) { TranscriptItem(it, onDiff, loadImage) { tool, i -> viewing = tool to i } }
-                if (working && approval == null) item(key = "thinking") { ThinkingRow(session.lastActivity) }
+                itemsIndexed(items, key = { _, it -> it.key }) { idx, item ->
+                    val focused = idx == focusedItemIndex
+                    val boxMod = if (focused) {
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(C.Clay.copy(alpha = 0.08f))
+                            .border(1.dp, C.Clay.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                            .padding(6.dp)
+                    } else {
+                        Modifier.fillMaxWidth()
+                    }
+                    Box(boxMod) {
+                        TranscriptItem(item, onDiff, loadImage) { tool, i -> viewing = tool to i }
+                    }
+                }
+                if (working && approval == null) item(key = "thinking") { ThinkingRow(if (stopping) "Stopping… Tap stop again to force" else session.lastActivity) }
                 else if (!working && approval == null && swarmSummary?.active == true) {
                     item(key = "swarm-active") {
                         ThinkingRow("Swarm active · ${swarmSummary.working} worker${if (swarmSummary.working == 1) "" else "s"} running")
@@ -391,7 +498,7 @@ fun SessionScreen(repository: Repository, sid: String, onBack: () -> Unit, onDif
                 effort = session?.effort.orEmpty(), onEffort = { repository.setEffort(sid, it) },
                 models = models, efforts = sessionModelEfforts,
                 onRefreshModels = { uiScope.launch { repository.refreshModels() } },
-                skill = session?.skill.orEmpty(), onSkillPicker = ::openSkillPicker,
+                skill = session?.skill.orEmpty(), skills = skills, onSkillPicker = ::openSkillPicker,
                 swarm = swarmDraft || session?.swarmMode == true, onSwarm = { swarmDraft = it },
                 onSend = { text, files, useSwarm ->
                     repository.sendMessage(sid, text, files, swarm = useSwarm)
@@ -547,7 +654,7 @@ private fun ReplyBar(
     effort: String, onEffort: (String) -> Unit,
     models: List<ModelInfo>, efforts: List<EffortOption>,
     onRefreshModels: () -> Unit,
-    skill: String, onSkillPicker: () -> Unit,
+    skill: String, skills: List<SkillInfo>, onSkillPicker: () -> Unit,
     swarm: Boolean, onSwarm: (Boolean) -> Unit,
     onSend: (String, List<PendingAttachment>, Boolean) -> Unit, onError: (String) -> Unit,
 ) {
@@ -555,6 +662,23 @@ private fun ReplyBar(
     var modeMenu by remember { mutableStateOf(false) }
     var modelMenu by remember { mutableStateOf(false) }
     var effortMenu by remember { mutableStateOf(false) }
+    var dismissedSlashFor by remember { mutableStateOf<String?>(null) }
+    val slashSuggestions = remember(text, skills) { suggestSlashCommands(text, skills) }
+    if (dismissedSlashFor != null && dismissedSlashFor != text) {
+        dismissedSlashFor = null
+    }
+    if (slashSuggestions.isNotEmpty() && dismissedSlashFor != text) {
+        SlashCommandSuggestions(
+            items = slashSuggestions,
+            onPick = { item ->
+                onText(item.insertText)
+                if (!item.insertText.endsWith(" ")) {
+                    dismissedSlashFor = item.insertText
+                }
+            },
+            onDismiss = { dismissedSlashFor = text },
+        )
+    }
     Row(
         Modifier
             .fillMaxWidth()
@@ -646,6 +770,88 @@ private fun ReplyBar(
                 .semantics { contentDescription = "Send" },
             contentAlignment = Alignment.Center,
         ) { CcIcon(R.drawable.ic_send, if (canSend) C.OnClay else C.Faint) }
+    }
+}
+
+@Composable
+private fun SlashCommandSuggestions(
+    items: List<SlashCommandItem>,
+    onPick: (SlashCommandItem) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(C.Card)
+            .border(1.dp, C.Border, RoundedCornerShape(14.dp))
+            .heightIn(max = 220.dp)
+            .verticalScroll(rememberScrollState()),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("Slash commands", color = C.Muted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+            Text(
+                "Dismiss",
+                color = C.Faint,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(role = Role.Button, onClick = onDismiss)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
+        items.forEachIndexed { idx, item ->
+            if (idx > 0) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(C.Border))
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(role = Role.Button) { onPick(item) }
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        item.command,
+                        color = C.Text,
+                        fontSize = 13.5.sp,
+                        fontFamily = Mono,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        item.description,
+                        color = C.Muted,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (item.badge.isNotBlank()) {
+                    Text(
+                        item.badge,
+                        color = C.ClayText,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(C.Surface)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        }
     }
 }
 

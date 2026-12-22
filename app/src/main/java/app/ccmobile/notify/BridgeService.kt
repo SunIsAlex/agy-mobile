@@ -156,7 +156,7 @@ class BridgeService : LifecycleService() {
             // Session events arrive with every message; only repost when the text or steps change,
             // since Android drops updates that come faster than a few a second.
             val stepSig = session.steps.joinToString("\n") { "${it.status}:${it.title}" }
-            val shows = listOf(session.title, session.status, session.lastActivity, stepSig)
+            val shows = listOf(session.title, session.status, session.lastActivity, session.stopping.toString(), stepSig)
             if (posted.put(session.id, shows) != shows) Notifier.showWorking(this, session, since)
         }
     }
