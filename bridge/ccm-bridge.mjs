@@ -1184,6 +1184,7 @@ class Session {
   ensureProcess() {
     if (this.link && !this.link.closed) return;
     if (this.link?.closed) this.link = null;
+    this.idleExit = false;
     this.carbonNoticeShown = false;
     this.hydrogenNoticeShown = false;
     const route = this.resolveSessionRouting();
@@ -1413,6 +1414,8 @@ class Session {
         this.ensureProcess();
         queued.forEach((m) => this.writeCli(m));
         for (const q of queuedAcp) this.runAcpPrompt(q.promptText, q.savedAttachments);
+        if (queuedAcp.length) this.setStatus('working', 'Thinking');
+        return;
       } else if (cancelled) {
         this.setStatus('idle', 'Interrupted');
         return;
@@ -2245,8 +2248,10 @@ class Session {
   }
 
   runAcpPrompt(promptText, savedAttachments = []) {
+    if (this.idleExit && (!this.link || this.link.closed)) this.idleExit = false;
     if (this.idleExit || this.cancel.cancelling) {
       this.acpPromptQueue.push({ promptText, savedAttachments });
+      if (this.cancel.cancelling) this.cancel.hurry();
       return;
     }
     if (!this.link || this.link.closed) this.ensureProcess();
@@ -2280,13 +2285,26 @@ class Session {
         if (turn.cancelled) {
           this.recordCancelledUsage(reply.value);
           if (!this.acpPromptsSent.size) this.settleCancel();
+        } else if (this.acpPromptsSent.size > 0) {
+          // A newer prompt is already in flight (e.g. follow-up sent while a background task kept
+          // the earlier prompt open): flush the earlier turn's text/usage without flipping to idle.
+          this.flushAcpTurnText(normalizeAcpUsage(reply.value?.usage));
+          if (!this.acpTurn) this.beginAcpTurn();
         } else {
           this.finishAcpTurnSuccess(reply.value);
         }
       } catch (err) {
         this.acpPromptsSent.delete(turn);
-        if (!turn.cancelled) this.finishAcpTurnError(err);
-        else if (!this.acpPromptsSent.size) this.settleCancel();
+        if (!turn.cancelled) {
+          if (this.acpPromptsSent.size > 0) {
+            this.flushAcpTurnText();
+            if (!this.acpTurn) this.beginAcpTurn();
+          } else {
+            this.finishAcpTurnError(err);
+          }
+        } else if (!this.acpPromptsSent.size) {
+          this.settleCancel();
+        }
       }
     })();
   }
@@ -3408,7 +3426,9 @@ class Session {
         this.link.kill();
       }
     }
-    const priorUnansweredPrompts = this.collectPriorUnansweredPrompts();
+    const priorUnansweredPrompts = (this.status === 'working' || this.acpPromptsSent.size > 0)
+      ? []
+      : this.collectPriorUnansweredPrompts();
     this.ensureProcess();
     let promptText = text;
     if (useSwarm && process.env.CCM_LEGACY_PROTO !== '1') {
@@ -3453,7 +3473,7 @@ class Session {
     this.lastTurnPrompt = promptText;
     this.lastTurnLegacyContent = legacyContent;
     this.dispatchUserPrompt(promptText, saved, legacyContent);
-    this.setStatus('working', 'Thinking');
+    this.setStatus('working', (this.cancel.cancelling || this.idleExit) ? 'Finishing cancel…' : 'Thinking');
   }
 
   /** Writes attachments ({name, mime, data: base64}) to this session's folder. */

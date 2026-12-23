@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CancelController } from '../cancel-controller.mjs';
 
-const timings = { nudgeMs: 90, forceMs: 210, quietMs: 120, repeatMs: 75 };
+const timings = { nudgeMs: 90, forceMs: 210, handoffMs: 45, quietMs: 120, repeatMs: 75 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms * 3));
 function setup() {
   const calls = [];
@@ -92,4 +92,20 @@ test('CancelController: guard lets go at the start or the end of a cancel, and p
   assert.deepEqual(await reply, { cancelled: true });
   assert.deepEqual(await cancel.guard(never, turn, 'start'), { cancelled: true }, 'already cancelled');
   assert.equal(cancel.waiters.size, 0);
+});
+
+test('CancelController: hurry() nudges immediately once and tightens force escalation to handoffMs', async () => {
+  const { cancel, calls } = setup();
+  cancel.begin();
+  cancel.request();
+  const t0 = performance.now();
+  assert.equal(cancel.hurry(), true);
+  assert.deepEqual(calls, ['nudge'], 'hurry nudges synchronously without waiting for nudgeMs');
+  assert.equal(cancel.hurry(), true);
+  assert.deepEqual(calls, ['nudge'], 'repeated hurry does not double-nudge');
+  await sleep(30); // 90ms > handoffMs (45ms) and well under forceMs (210ms)
+  const dt = performance.now() - t0;
+  assert.deepEqual(calls, ['nudge', 'force:timeout']);
+  assert.ok(dt < timings.forceMs, `forced after ${dt.toFixed(0)}ms, should be faster than forceMs=${timings.forceMs}ms`);
+  assert.equal(cancel.hurry(), false, 'hurry is a no-op once settled');
 });

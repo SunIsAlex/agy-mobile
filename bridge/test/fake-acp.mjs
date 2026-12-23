@@ -292,6 +292,26 @@ rl.on('line', async (line) => {
       if (text.includes('CANCEL_IGNORED')) {
         for (;;) { chunk('stuck '); await pause(20); }
       }
+      // Mimics agy.bin holding a prompt open while a background task runs: a follow-up prompt
+      // causes the earlier prompt to settle with end_turn immediately while the new prompt runs.
+      if (text.includes('BG_HOLD')) {
+        chunk('waiting on background task');
+        let bgEntry;
+        await new Promise((resolve) => {
+          bgEntry = {
+            cancel: () => resolve('cancelled'),
+            supersede: () => resolve('end_turn'),
+          };
+          activePrompts.set(s.sessionId, bgEntry);
+        }).then((stopReason) => {
+          if (activePrompts.get(s.sessionId) === bgEntry) activePrompts.delete(s.sessionId);
+          return reply({ stopReason });
+        });
+        break;
+      }
+      if (activePrompts.get(s.sessionId)?.supersede) {
+        activePrompts.get(s.sessionId).supersede();
+      }
       // Waits for a command to end and only then notices the cancel.
       if (text.includes('CANCEL_AFTER_TOOL')) {
         const tool = spawn('sleep', ['60'], { stdio: 'ignore' });

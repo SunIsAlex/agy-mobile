@@ -765,7 +765,13 @@ export class SessionManager {
 
     if (s.currentTurn) {
       s.queue.push({ promptBlocks, promptText });
-      this.commitEvent(s, { type: 'bridge', subtype: 'note', message: 'Queued message — will run right after the current turn.' });
+      const cancel = this.cancelFor(s);
+      if (s.currentTurn.cancelled || cancel.cancelling) {
+        cancel.hurry();
+        this.setStatus(s, 'working', 'Finishing cancel…');
+      } else {
+        this.commitEvent(s, { type: 'bridge', subtype: 'note', message: 'Queued message — will run right after the current turn.' });
+      }
       return;
     }
 

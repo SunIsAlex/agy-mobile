@@ -14,6 +14,7 @@ const bridgeEntry = process.env.CCM_TEST_BRIDGE ?? path.join(here, '..', 'ccm-br
 const fakeAcp = path.join(here, 'fake-acp.mjs');
 const NUDGE_MS = 400;
 const FORCE_MS = 1200;
+const HANDOFF_MS = 220;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
@@ -32,7 +33,7 @@ async function startBridge(engine, extraEnv = {}) {
     CCM_ROOT: '0', CCM_DISABLE_WAKELOCK: '1', CCM_AGY_PROTOCOL: 'acp', CCM_AGY_BIN: agy,
     CCM_BRIDGE_ENGINE: engine === 'v2' ? 'acp' : 'v1',
     CCM_AGY_DIR: path.join(tmp, 'agy-data'), CLAUDE_CONFIG_DIR: path.join(tmp, 'claude'), CLOUDSDK_CONFIG: tmp,
-    FAKE_ACP_LOG: logFile, CCM_CANCEL_NUDGE_MS: String(NUDGE_MS), CCM_CANCEL_FORCE_MS: String(FORCE_MS), ...extraEnv,
+    FAKE_ACP_LOG: logFile, CCM_CANCEL_NUDGE_MS: String(NUDGE_MS), CCM_CANCEL_FORCE_MS: String(FORCE_MS), CCM_CANCEL_HANDOFF_MS: String(HANDOFF_MS), ...extraEnv,
   });
   let proc;
   let socket;
@@ -189,11 +190,15 @@ const scenarios = {
     assert.ok(idle < 400, `${idle} ms`);
     await answers(b, sid, 'after two taps');
   },
-  async 'a message sent while stopping is answered next'(b) {
+  async 'a message sent while stopping hurries cancel and is answered fast'(b, t) {
     const { sid, from } = await begin(b, 'CANCEL_IGNORED');
     await b.wait(isCli(sid, 'stream_event'), from);
     await (await interrupt(b, sid)).stopping();
+    const sentAt = performance.now();
     await answers(b, sid, 'sent while stopping');
+    const elapsed = performance.now() - sentAt;
+    t.diagnostic(`answered after ${elapsed.toFixed(0)} ms (handoff=${HANDOFF_MS} ms, force=${FORCE_MS} ms)`);
+    assert.ok(elapsed < FORCE_MS, `expected fast handoff (< ${FORCE_MS} ms), got ${elapsed.toFixed(0)} ms`);
   },
   async 'with nothing running it changes nothing'(b) {
     const { sid, from } = await begin(b, 'hello there');
@@ -241,6 +246,22 @@ test('cancel', { concurrency: true }, async (t) => {
       } finally { await b.close(); }
     }),
   ]).concat([
+    t.test('v1 overlapping prompt during background task stays working and cancels cleanly', async () => {
+      const b = await startBridge('v1');
+      try {
+        const { sid, from } = await begin(b, 'BG_HOLD');
+        await b.wait((m) => isCli(sid, 'stream_event')(m) && String(m.msg.text_delta).includes('waiting on background'), from);
+        const followFrom = b.msgs.length;
+        // Follow-up triggers BG_HOLD to return end_turn immediately while CANCEL_TAIL stays active.
+        b.send({ op: 'send', sid, text: 'CANCEL_TAIL follow-up' });
+        await b.wait((m) => isCli(sid, 'stream_event')(m) && String(m.msg.text_delta).includes('early'), followFrom);
+        // Must NOT have emitted a premature result/success or flipped to idle while the follow-up is running.
+        assert.equal(b.msgs.slice(followFrom).some(isCli(sid, 'result')), false, 'no premature result while follow-up runs');
+        assert.equal(b.msgs.slice(followFrom).some(isStatus(sid, 'idle')), false, 'must stay working while follow-up runs');
+        await (await interrupt(b, sid)).idle();
+        await answers(b, sid, 'after bg follow-up cancel');
+      } finally { await b.close(); }
+    }),
     t.test('v1 after the bridge restarts mid-turn', async () => {
       const b = await startBridge('v1');
       try {

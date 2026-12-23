@@ -21,6 +21,7 @@ export function cancelTimings(env = process.env) {
   return {
     nudgeMs: positive(env.CCM_CANCEL_NUDGE_MS, 800),
     forceMs: positive(env.CCM_CANCEL_FORCE_MS, 3000),
+    handoffMs: positive(env.CCM_CANCEL_HANDOFF_MS, 500),
     quietMs: positive(env.CCM_CANCEL_QUIET_MS, 400),
     repeatMs: positive(env.CCM_CANCEL_REPEAT_MS, 600),
   };
@@ -35,7 +36,9 @@ export class CancelController {
     this.cancelledThrough = 0; // tokens up to this generation are cancelled
     this.cancelling = false;
     this.forced = false;
+    this.nudged = false;
     this.requestedAt = 0;
+    this.forceAt = 0;
     this.quarantineUntil = 0;
     this.awaitReply = true;
     this.timers = new Map();
@@ -61,12 +64,14 @@ export class CancelController {
     if (!this.cancelling) {
       this.cancelling = true;
       this.forced = false;
+      this.nudged = false;
       this.requestedAt = this.now();
       this.cancelledThrough = this.generation;
       this.awaitReply = awaitReply;
       this.release('start');
       if (force) { this.escalate('user'); return 'forced'; }
-      this.arm('nudge', this.timings.nudgeMs, () => this.callbacks.onNudge());
+      this.arm('nudge', this.timings.nudgeMs, () => this.nudge());
+      this.forceAt = this.requestedAt + this.timings.forceMs;
       this.arm('force', this.timings.forceMs, () => this.escalate('timeout'));
       if (!awaitReply) this.armQuiet();
       return 'started';
@@ -78,9 +83,35 @@ export class CancelController {
     return 'forced';
   }
 
+  nudge() {
+    if (!this.cancelling || this.forced || this.nudged) return;
+    this.nudged = true;
+    clearTimeout(this.timers.get('nudge'));
+    this.timers.delete('nudge');
+    this.callbacks.onNudge();
+  }
+
+  /**
+   * Called when a new user message is waiting on this cancel to finish: nudges immediately
+   * and tightens the force deadline so the new turn is not stalled for the full forceMs wait.
+   */
+  hurry() {
+    if (!this.cancelling || this.forced) return false;
+    if (!this.nudged) this.nudge();
+    if (!this.cancelling || this.forced) return true;
+    const handoffMs = positive(this.timings.handoffMs, 500);
+    const targetAt = this.now() + handoffMs;
+    if (!this.forceAt || targetAt < this.forceAt) {
+      this.forceAt = targetAt;
+      this.arm('force', handoffMs, () => this.escalate('timeout'));
+    }
+    return true;
+  }
+
   escalate(reason) {
     if (!this.cancelling || this.forced) return;
     this.forced = true;
+    this.forceAt = 0;
     this.clearTimers();
     this.callbacks.onForce(reason);
   }
@@ -102,6 +133,8 @@ export class CancelController {
   settle() {
     if (!this.cancelling) return false;
     this.cancelling = false;
+    this.nudged = false;
+    this.forceAt = 0;
     this.clearTimers();
     // A turn begun meanwhile (a message sent while stopping) must not lose its own output.
     this.quarantineUntil = this.generation > this.cancelledThrough ? 0 : this.now() + this.timings.quietMs;
